@@ -42,6 +42,16 @@ impl fmt::Display for Error {
     }
 }
 
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.kind {
+            ErrorKind::Io(err) => Some(err),
+            ErrorKind::Fmt(err) => Some(err),
+            ErrorKind::Decoder(_) | ErrorKind::Parser(_) => None,
+        }
+    }
+}
+
 impl From<std::io::Error> for self::Error {
     fn from(err: std::io::Error) -> Self {
         Error {

@@ -67,7 +67,7 @@ OPCODES = (
     "Closure",
 )
 
-# Opcodes with a concrete, non-todo!() arm in src/lua40.rs.
+# Opcodes with a concrete Op representation in src/lua40.rs.
 DECODER_IMPLEMENTED = frozenset({0, 1, 2, 5, 6, 7, 11, 12, 18, 23, 35})
 TEST_NUMBER = 3.14159265358979323846e8
 MAX_PROTO_DEPTH = 256
@@ -347,9 +347,9 @@ def last_logged_instruction(output: BinaryIO) -> str:
 def classify_cli_failure(stderr: bytes, instruction: str) -> tuple[str, str, str]:
     """Classify a nonzero CLI exit and attach the best available location."""
     message = stderr.decode("utf-8", errors="replace")
-    if "failed to decode" in message:
+    if "decoder error:" in message or "failed to decode" in message:
         decode_status, decompile_status = "decoder_error", "blocked_by_decoder"
-    elif "failed to parse" in message:
+    elif "parser error:" in message or "failed to parse" in message:
         decode_status, decompile_status = "ok", "parser_error"
     elif "scribe failed" in message:
         decode_status, decompile_status = "ok", "scribe_error"
@@ -397,8 +397,8 @@ def build_cli(project_root: Path) -> Path:
     raise RuntimeError("cargo build succeeded but the luad executable was not found")
 
 
-def inspect_files(root: Path) -> list[FileResult]:
-    """Scan all `.sco` files and run the CLI where decoding can reach the parser."""
+def inspect_files(root: Path, verify_cli: bool = False) -> list[FileResult]:
+    """Scan all chunks and optionally verify status with the actual CLI."""
     project_root = Path(__file__).resolve().parents[1]
     files = sorted(root.rglob("*.sco"))
     results: list[FileResult] = []
@@ -441,6 +441,8 @@ def inspect_files(root: Path) -> list[FileResult]:
             result.decode_status = "decoder_gap"
             result.decompile_status = "blocked_by_decoder"
             result.first_failure = report.first_decoder_gap.describe()
+            if verify_cli:
+                pending_cli.append((result, path))
         else:
             pending_cli.append((result, path))
         results.append(result)
@@ -454,10 +456,10 @@ def inspect_files(root: Path) -> list[FileResult]:
                 result.first_failure,
             ) = run_cli(binary, path)
 
-    if opcode_gaps_found:
+    if opcode_gaps_found and not verify_cli:
         print(
             "Note: decoder-gap files are classified from the checked-in opcode "
-            "implementation and are not run through the CLI.",
+            "implementation. Use --verify-cli to run them through the CLI.",
             file=sys.stderr,
         )
     return results
@@ -523,6 +525,11 @@ def parse_args() -> argparse.Namespace:
         default=project_root / "data" / "aquanox",
         help="directory to scan recursively (default: data/aquanox)",
     )
+    parser.add_argument(
+        "--verify-cli",
+        action="store_true",
+        help="run the CLI on every structurally valid chunk, including known decoder gaps",
+    )
     return parser.parse_args()
 
 
@@ -536,7 +543,7 @@ def main() -> int:
         print(f"corpus directory does not exist: {args.root}", file=sys.stderr)
         return 2
     try:
-        results = inspect_files(args.root)
+        results = inspect_files(args.root, verify_cli=args.verify_cli)
     except RuntimeError as error:
         print(error, file=sys.stderr)
         return 2
