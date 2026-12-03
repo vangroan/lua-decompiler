@@ -2287,4 +2287,570 @@ mod tests {
 
         assert!(error.to_string().contains("prototype nesting exceeds"));
     }
+
+    // ------------------------------------------------------------------------
+    // Table operations
+    // ------------------------------------------------------------------------
+
+    /// Maximum stack size used by the table fixtures.
+    const TABLE_MAX_STACK: u32 = 80;
+
+    /// Encode an instruction without operands.
+    fn op(opcode: Opcode) -> u64 {
+        opcode as u64
+    }
+
+    /// Encode an instruction with an unsigned `U`, `K` or `L` operand.
+    fn op_u(opcode: Opcode, value: u32) -> u64 {
+        instruction_u(opcode as u64, value)
+    }
+
+    /// Encode an instruction with a signed `S` operand.
+    fn op_s(opcode: Opcode, value: i32) -> u64 {
+        instruction_s(opcode as u64, value)
+    }
+
+    /// Encode an instruction with `A` and `B` operands.
+    fn op_ab(opcode: Opcode, a: u32, b: u32) -> u64 {
+        instruction_ab(opcode as u64, a, b)
+    }
+
+    /// Build a little-endian 32-bit chunk whose main function allows
+    /// [`TABLE_MAX_STACK`] stack slots, enough for large constructors.
+    fn make_table_chunk(source: &[u8], strings: &[&[u8]], instructions: &[u64]) -> Vec<u8> {
+        let mut chunk = make_chunk_with_tables(
+            Endian::Little,
+            4,
+            4,
+            4,
+            8,
+            Some(source),
+            strings,
+            &[],
+            &[],
+            instructions,
+        );
+        // Header (21 bytes), source string (size_t + bytes + NUL),
+        // line_defined, num_params, is_vararg byte, then max_stack.
+        let max_stack = 21 + 4 + source.len() + 1 + 4 + 4 + 1;
+        chunk[max_stack..max_stack + 4].copy_from_slice(&TABLE_MAX_STACK.to_le_bytes());
+        chunk
+    }
+
+    #[test]
+    fn parses_dotted_indexed_and_computed_table_reads() {
+        // local i = 1
+        // a = t.name
+        // b = t["not a name"]
+        // c = t["end"]
+        // d = t[2]
+        // e = t[i]
+        // f = t.x.y
+        // g = fn().z
+        let strings: [&[u8]; 14] = [
+            b"t",
+            b"name",
+            b"not a name",
+            b"end",
+            b"x",
+            b"y",
+            b"fn",
+            b"z",
+            b"a",
+            b"b",
+            b"c",
+            b"d",
+            b"e",
+            b"f",
+        ];
+        let strings_with_g = [&strings[..], &[b"g".as_slice()]].concat();
+        let chunk = make_table_chunk(
+            b"reads",
+            &strings_with_g,
+            &[
+                op_s(Opcode::PushInt, 1),
+                op_u(Opcode::GetGlobal, 0),
+                op_u(Opcode::GetDotted, 1),
+                op_u(Opcode::SetGlobal, 8),
+                op_u(Opcode::GetGlobal, 0),
+                op_u(Opcode::GetDotted, 2),
+                op_u(Opcode::SetGlobal, 9),
+                op_u(Opcode::GetGlobal, 0),
+                op_u(Opcode::GetDotted, 3),
+                op_u(Opcode::SetGlobal, 10),
+                // OP_GETTABLE: `t 2 -> t[2]`.
+                op_u(Opcode::GetGlobal, 0),
+                op_s(Opcode::PushInt, 2),
+                op(Opcode::GetTable),
+                op_u(Opcode::SetGlobal, 11),
+                // OP_GETINDEXED reads its key from local slot 0.
+                op_u(Opcode::GetGlobal, 0),
+                op_u(Opcode::GetIndexed, 0),
+                op_u(Opcode::SetGlobal, 12),
+                op_u(Opcode::GetGlobal, 0),
+                op_u(Opcode::GetDotted, 4),
+                op_u(Opcode::GetDotted, 5),
+                op_u(Opcode::SetGlobal, 13),
+                op_u(Opcode::GetGlobal, 6),
+                op_ab(Opcode::Call, 1, 1),
+                op_u(Opcode::GetDotted, 7),
+                op_u(Opcode::SetGlobal, 14),
+                0,
+            ],
+        );
+
+        assert_eq!(
+            decompile(&chunk).expect("table reads should parse"),
+            concat!(
+                "local a = 1\n",
+                "a = t.name\n",
+                "b = t[\"not a name\"]\n",
+                "c = t[\"end\"]\n",
+                "d = t[2]\n",
+                "e = t[a]\n",
+                "f = t.x.y\n",
+                "g = fn().z\n",
+            )
+        );
+    }
+
+    #[test]
+    fn parses_table_writes_and_merged_pops() {
+        // local v = 7
+        // t.x = v          -- OP_SETTABLE 3 3
+        // t[v] = t.x       -- OP_SETTABLE 3 4: merges the POP of local `v`
+        // return
+        let chunk = make_table_chunk(
+            b"writes",
+            &[b"t", b"x"],
+            &[
+                op_s(Opcode::PushInt, 7),
+                op_u(Opcode::GetGlobal, 0),
+                op_u(Opcode::PushString, 1),
+                op_u(Opcode::GetLocal, 0),
+                op_ab(Opcode::SetTable, 3, 3),
+                op_u(Opcode::GetGlobal, 0),
+                op_u(Opcode::GetLocal, 0),
+                op_u(Opcode::GetGlobal, 0),
+                op_u(Opcode::GetDotted, 1),
+                op_ab(Opcode::SetTable, 3, 4),
+                op_u(Opcode::Return, 0),
+                0,
+            ],
+        );
+
+        // The bare `return` shows that the merged pop also removed local `a`.
+        assert_eq!(
+            decompile(&chunk).expect("table writes should parse"),
+            "local a = 7\nt.x = a\nt[a] = t.x\nreturn\n"
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_and_malformed_table_writes() {
+        // t.x, y = 1, 2 stores through OP_SETTABLE 4 1, with `2` between the
+        // key and the value.
+        let multiple = make_table_chunk(
+            b"multiple",
+            &[b"t", b"x", b"y"],
+            &[
+                op_u(Opcode::GetGlobal, 0),
+                op_u(Opcode::PushString, 1),
+                op_s(Opcode::PushInt, 1),
+                op_s(Opcode::PushInt, 2),
+                op_u(Opcode::SetGlobal, 2),
+                op_ab(Opcode::SetTable, 4, 1),
+                0,
+            ],
+        );
+        let error = decompile(&multiple).expect_err("multiple assignment is unsupported");
+        assert!(error.contains("\"multiple\"@ip5"), "{error}");
+        assert!(error.contains("multiple assignment"), "{error}");
+
+        let short_pop = make_table_chunk(
+            b"short-pop",
+            &[b"t"],
+            &[
+                op_u(Opcode::GetGlobal, 0),
+                op_s(Opcode::PushInt, 1),
+                op_s(Opcode::PushInt, 2),
+                op_ab(Opcode::SetTable, 3, 2),
+                0,
+            ],
+        );
+        let error = decompile(&short_pop).expect_err("SETTABLE must pop its operands");
+        assert!(
+            error.contains("must pop its table, key and value"),
+            "{error}"
+        );
+
+        let underflow = make_table_chunk(
+            b"underflow",
+            &[b"t"],
+            &[
+                op_u(Opcode::GetGlobal, 0),
+                op_s(Opcode::PushInt, 1),
+                op_ab(Opcode::SetTable, 3, 3),
+                0,
+            ],
+        );
+        let error = decompile(&underflow).expect_err("SETTABLE needs three operands");
+        assert!(error.contains("\"underflow\"@ip2"), "{error}");
+        assert!(error.contains("operand stack underflow"), "{error}");
+    }
+
+    #[test]
+    fn parses_list_map_and_mixed_constructors_in_field_order() {
+        // empty = {}
+        // list = {1, "two", nil}
+        // map = {b = 1, ["not name"] = 2, [3] = 4, a = 5}
+        // mixed = {1, 2; k = 3}
+        // flipped = {k = 3; 1}
+        // nested = {{1}; k = {j = 2}}
+        let chunk = make_table_chunk(
+            b"constructors",
+            &[
+                b"empty",
+                b"list",
+                b"two",
+                b"map",
+                b"b",
+                b"not name",
+                b"a",
+                b"mixed",
+                b"k",
+                b"flipped",
+                b"nested",
+                b"j",
+            ],
+            &[
+                op_u(Opcode::CreateTable, 0),
+                op_u(Opcode::SetGlobal, 0),
+                // OP_SETLIST 0 3: `t v1 v2 v3 -> t`.
+                op_u(Opcode::CreateTable, 3),
+                op_s(Opcode::PushInt, 1),
+                op_u(Opcode::PushString, 2),
+                op_u(Opcode::PushNil, 1),
+                op_ab(Opcode::SetList, 0, 3),
+                op_u(Opcode::SetGlobal, 1),
+                // OP_SETMAP 4: `t k1 v1 .. k4 v4 -> t`.
+                op_u(Opcode::CreateTable, 4),
+                op_u(Opcode::PushString, 4),
+                op_s(Opcode::PushInt, 1),
+                op_u(Opcode::PushString, 5),
+                op_s(Opcode::PushInt, 2),
+                op_s(Opcode::PushInt, 3),
+                op_s(Opcode::PushInt, 4),
+                op_u(Opcode::PushString, 6),
+                op_s(Opcode::PushInt, 5),
+                op_u(Opcode::SetMap, 4),
+                op_u(Opcode::SetGlobal, 3),
+                op_u(Opcode::CreateTable, 3),
+                op_s(Opcode::PushInt, 1),
+                op_s(Opcode::PushInt, 2),
+                op_ab(Opcode::SetList, 0, 2),
+                op_u(Opcode::PushString, 8),
+                op_s(Opcode::PushInt, 3),
+                op_u(Opcode::SetMap, 1),
+                op_u(Opcode::SetGlobal, 7),
+                op_u(Opcode::CreateTable, 2),
+                op_u(Opcode::PushString, 8),
+                op_s(Opcode::PushInt, 3),
+                op_u(Opcode::SetMap, 1),
+                op_s(Opcode::PushInt, 1),
+                op_ab(Opcode::SetList, 0, 1),
+                op_u(Opcode::SetGlobal, 9),
+                op_u(Opcode::CreateTable, 2),
+                op_u(Opcode::CreateTable, 1),
+                op_s(Opcode::PushInt, 1),
+                op_ab(Opcode::SetList, 0, 1),
+                op_ab(Opcode::SetList, 0, 1),
+                op_u(Opcode::PushString, 8),
+                op_u(Opcode::CreateTable, 1),
+                op_u(Opcode::PushString, 11),
+                op_s(Opcode::PushInt, 2),
+                op_u(Opcode::SetMap, 1),
+                op_u(Opcode::SetMap, 1),
+                op_u(Opcode::SetGlobal, 10),
+                0,
+            ],
+        );
+
+        assert_eq!(
+            decompile(&chunk).expect("constructors should parse"),
+            concat!(
+                "empty = {}\n",
+                "list = {1, \"two\", nil}\n",
+                "map = {b = 1, [\"not name\"] = 2, [3] = 4, a = 5}\n",
+                "mixed = {1, 2; k = 3}\n",
+                "flipped = {k = 3; 1}\n",
+                "nested = {{1}; k = {j = 2}}\n",
+            )
+        );
+    }
+
+    #[test]
+    fn parses_constructors_as_assigned_values_call_arguments_and_locals() {
+        // t.config = {speed = 2}
+        // register({1})
+        // local l = {}
+        // l.n = 1
+        let chunk = make_table_chunk(
+            b"constructor-uses",
+            &[b"t", b"config", b"speed", b"register", b"n"],
+            &[
+                op_u(Opcode::GetGlobal, 0),
+                op_u(Opcode::PushString, 1),
+                op_u(Opcode::CreateTable, 1),
+                op_u(Opcode::PushString, 2),
+                op_s(Opcode::PushInt, 2),
+                op_u(Opcode::SetMap, 1),
+                op_ab(Opcode::SetTable, 3, 3),
+                op_u(Opcode::GetGlobal, 3),
+                op_u(Opcode::CreateTable, 1),
+                op_s(Opcode::PushInt, 1),
+                op_ab(Opcode::SetList, 0, 1),
+                op_ab(Opcode::Call, 0, 0),
+                op_u(Opcode::CreateTable, 0),
+                op_u(Opcode::GetLocal, 0),
+                op_u(Opcode::PushString, 4),
+                op_s(Opcode::PushInt, 1),
+                op_ab(Opcode::SetTable, 3, 3),
+                0,
+            ],
+        );
+
+        assert_eq!(
+            decompile(&chunk).expect("constructor uses should parse"),
+            concat!(
+                "t.config = {speed = 2}\n",
+                "register({1})\n",
+                "local a = {}\n",
+                "a.n = 1\n",
+            )
+        );
+    }
+
+    #[test]
+    fn parses_constructors_split_across_flushes() {
+        // list = {1, 2, ..., 63}: OP_SETLIST 0 62 stores 1..62, then
+        // OP_SETLIST 1 1 stores index 63 (LFIELDS_PER_FLUSH is 62).
+        let mut instructions = vec![op_u(Opcode::CreateTable, 63)];
+        for value in 1..=62 {
+            instructions.push(op_s(Opcode::PushInt, value));
+        }
+        instructions.push(op_ab(Opcode::SetList, 0, 62));
+        instructions.push(op_s(Opcode::PushInt, 63));
+        instructions.push(op_ab(Opcode::SetList, 1, 1));
+        instructions.push(op_u(Opcode::SetGlobal, 0));
+        // map = {[1] = 1, ..., [32] = 32}: OP_SETMAP 31, then OP_SETMAP 1.
+        instructions.push(op_u(Opcode::CreateTable, 32));
+        for value in 1..=31 {
+            instructions.push(op_s(Opcode::PushInt, value));
+            instructions.push(op_s(Opcode::PushInt, value));
+        }
+        instructions.push(op_u(Opcode::SetMap, 31));
+        instructions.push(op_s(Opcode::PushInt, 32));
+        instructions.push(op_s(Opcode::PushInt, 32));
+        instructions.push(op_u(Opcode::SetMap, 1));
+        instructions.push(op_u(Opcode::SetGlobal, 1));
+        instructions.push(0);
+        let chunk = make_table_chunk(b"flushes", &[b"list", b"map"], &instructions);
+
+        let list = (1..=63)
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let map = (1..=32)
+            .map(|value| format!("[{value}] = {value}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert_eq!(
+            decompile(&chunk).expect("flushed constructors should parse"),
+            format!("list = {{{list}}}\nmap = {{{map}}}\n")
+        );
+    }
+
+    #[test]
+    fn rejects_inconsistent_constructors() {
+        let cases: [(&[u8], &[u64], &str); 6] = [
+            (
+                b"too-few",
+                &[
+                    op_u(Opcode::CreateTable, 2),
+                    op_s(Opcode::PushInt, 1),
+                    op_ab(Opcode::SetList, 0, 1),
+                    op_u(Opcode::SetGlobal, 0),
+                    0,
+                ],
+                "declares 2 fields but stores 1",
+            ),
+            (
+                b"too-many",
+                &[
+                    op_u(Opcode::CreateTable, 1),
+                    op_s(Opcode::PushInt, 1),
+                    op_s(Opcode::PushInt, 2),
+                    op_ab(Opcode::SetList, 0, 2),
+                    0,
+                ],
+                "more than its 1 declared fields",
+            ),
+            (
+                b"not-a-table",
+                &[
+                    op_u(Opcode::GetGlobal, 0),
+                    op_s(Opcode::PushInt, 1),
+                    op_ab(Opcode::SetList, 0, 1),
+                    0,
+                ],
+                "SETLIST target is not a table",
+            ),
+            (
+                b"block-index",
+                &[
+                    op_u(Opcode::CreateTable, 1),
+                    op_s(Opcode::PushInt, 1),
+                    op_ab(Opcode::SetList, 1, 1),
+                    0,
+                ],
+                "stores from index 63 but the constructor has 0 positional fields",
+            ),
+            (
+                b"three-parts",
+                &[
+                    op_u(Opcode::CreateTable, 3),
+                    op_u(Opcode::PushString, 0),
+                    op_s(Opcode::PushInt, 1),
+                    op_u(Opcode::SetMap, 1),
+                    op_s(Opcode::PushInt, 2),
+                    op_ab(Opcode::SetList, 0, 1),
+                    op_u(Opcode::PushString, 0),
+                    op_s(Opcode::PushInt, 3),
+                    op_u(Opcode::SetMap, 1),
+                    0,
+                ],
+                "more than one positional and one named part",
+            ),
+            (
+                b"map-underflow",
+                &[
+                    op_u(Opcode::CreateTable, 1),
+                    op_u(Opcode::PushString, 0),
+                    op_u(Opcode::SetMap, 1),
+                    0,
+                ],
+                "operand stack underflow",
+            ),
+        ];
+
+        for (source, instructions, expected) in cases {
+            let chunk = make_table_chunk(source, &[b"g"], instructions);
+            let error = decompile(&chunk).expect_err("inconsistent constructor must fail");
+            assert!(error.contains(expected), "{error}");
+            assert!(
+                error.contains(&format!("{:?}@ip", String::from_utf8_lossy(source))),
+                "error must identify the instruction: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_method_calls_from_push_self() {
+        // obj:move(1)
+        // result = a.b:get()
+        // return obj:done()
+        let chunk = make_table_chunk(
+            b"methods",
+            &[b"obj", b"move", b"result", b"a", b"b", b"get", b"done"],
+            &[
+                op_u(Opcode::GetGlobal, 0),
+                op_u(Opcode::PushSelf, 1),
+                op_s(Opcode::PushInt, 1),
+                op_ab(Opcode::Call, 0, 0),
+                op_u(Opcode::GetGlobal, 3),
+                op_u(Opcode::GetDotted, 4),
+                op_u(Opcode::PushSelf, 5),
+                op_ab(Opcode::Call, 0, 1),
+                op_u(Opcode::SetGlobal, 2),
+                op_u(Opcode::GetGlobal, 0),
+                op_u(Opcode::PushSelf, 6),
+                op_ab(Opcode::TailCall, 0, 0),
+                0,
+            ],
+        );
+        assert_eq!(
+            decompile(&chunk).expect("method calls should parse"),
+            "obj:move(1)\nresult = a.b:get()\nreturn obj:done()\n"
+        );
+
+        // x = obj.m   -- not valid bytecode: OP_PUSHSELF value used as data.
+        let misuse = make_table_chunk(
+            b"self-misuse",
+            &[b"obj", b"m", b"x"],
+            &[
+                op_u(Opcode::GetGlobal, 0),
+                op_u(Opcode::PushSelf, 1),
+                op_u(Opcode::SetGlobal, 2),
+                0,
+            ],
+        );
+        let error = decompile(&misuse).expect_err("PUSHSELF slots belong to a call");
+        assert!(error.contains("used outside a call"), "{error}");
+    }
+
+    #[test]
+    fn assigns_to_undeclared_stack_locals_before_table_writes() {
+        // local x          -- OP_PUSHNIL 1 leaves `x` on the stack, undeclared
+        // x = f()          -- OP_SETLOCAL 0 stores into that slot
+        // x.n = 1
+        let chunk = make_table_chunk(
+            b"declared-later",
+            &[b"f", b"n"],
+            &[
+                op_u(Opcode::PushNil, 1),
+                op_u(Opcode::GetGlobal, 0),
+                op_ab(Opcode::Call, 1, 1),
+                op_u(Opcode::SetLocal, 0),
+                op_u(Opcode::GetLocal, 0),
+                op_u(Opcode::PushString, 1),
+                op_s(Opcode::PushInt, 1),
+                op_ab(Opcode::SetTable, 3, 3),
+                0,
+            ],
+        );
+        assert_eq!(
+            decompile(&chunk).expect("assignment to an undeclared local should parse"),
+            "local a = nil
+a = f()
+a.n = 1
+"
+        );
+
+        let skipped = make_table_chunk(
+            b"skipped",
+            &[],
+            &[op_s(Opcode::PushInt, 1), op_u(Opcode::SetLocal, 3), 0],
+        );
+        let error = decompile(&skipped).expect_err("slot 3 is neither active nor on the stack");
+        assert!(error.contains("skips active locals ending at 0"), "{error}");
+    }
+
+    #[test]
+    fn rejects_indexing_expressions_without_lua_40_syntax() {
+        // ("text").len has no Lua 4.0 source form: only names, fields and
+        // call results can be indexed.
+        let chunk = make_table_chunk(
+            b"literal-index",
+            &[b"text", b"len", b"x"],
+            &[
+                op_u(Opcode::PushString, 0),
+                op_u(Opcode::GetDotted, 1),
+                op_u(Opcode::SetGlobal, 2),
+                0,
+            ],
+        );
+        let error = decompile(&chunk).expect_err("literal cannot be indexed");
+        assert!(error.contains("can only call or index"), "{error}");
+    }
 }

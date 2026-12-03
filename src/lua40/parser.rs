@@ -4,12 +4,19 @@
 use std::fmt::{self, Formatter};
 
 use super::ast::{
-    Assign, BinExpr, BinOp, Block, Call, CondExpr, CondOp, Expr, Ident, IfHead, Lit, LocalVar,
-    Node, Stmt, UnaryExpr, UnaryOp,
+    Assign, BinExpr, BinOp, Block, Call, CondExpr, CondOp, Expr, Field, Ident, IfHead, Index, Lit,
+    LocalVar, Node, Stmt, TableCons, UnaryExpr, UnaryOp, Var,
 };
 use super::decoder::{Op, Proto};
 use crate::errors::{Error, Result};
 use crate::lua40::ast::{IfBlock, Partial, Syntax};
+
+/// Number of positional constructor fields stored by one `OP_SETLIST`.
+///
+/// This is `LFIELDS_PER_FLUSH` from the reference `llimits.h`: 64, capped at
+/// `MAXSTACK / 4` = 62 for the stock `MAXSTACK` of 250. `OP_SETLIST A B`
+/// stores its values starting at index `A * LFIELDS_PER_FLUSH + 1`.
+const LFIELDS_PER_FLUSH: u32 = 62;
 
 const ASCII_CHARS: [u8; 26] = [
     'a' as u8, 'b' as u8, 'c' as u8, 'd' as u8, 'e' as u8, 'f' as u8, 'g' as u8, 'h' as u8,
@@ -57,10 +64,53 @@ struct BlockSpan {
     end: Ip,
 }
 
+/// Value in one operand-stack slot above the active locals.
 #[derive(Debug)]
 struct StackValue {
+    /// Instruction that pushed the value.
     origin: Ip,
-    expr: Expr,
+    slot: Slot,
+}
+
+/// Contents of an operand-stack slot.
+///
+/// Most slots hold a finished expression. The others hold values that only
+/// specific instructions may consume, so they cannot be turned into an
+/// expression until that instruction has run.
+#[derive(Debug)]
+enum Slot {
+    /// Finished expression.
+    Expr(Expr),
+    /// Table pushed by `OP_CREATETABLE` whose constructor fields are still
+    /// being stored by `OP_SETLIST` and `OP_SETMAP`.
+    Table(TableBuilder),
+    /// Method function `object.name` pushed by `OP_PUSHSELF`.
+    ///
+    /// Always directly below a [`Slot::Receiver`]; the pair is consumed by
+    /// the `OP_CALL` or `OP_TAILCALL` of a method call `object:name(...)`.
+    Method { object: Expr, name: Ident },
+    /// Copy of the method's receiver object, pushed by `OP_PUSHSELF` as the
+    /// implicit first call argument. The expression lives in the
+    /// [`Slot::Method`] below it so that it is written only once.
+    Receiver,
+}
+
+/// Table constructor under construction on the operand stack.
+#[derive(Debug)]
+struct TableBuilder {
+    cons: TableCons,
+    /// Field count from the `OP_CREATETABLE` operand.
+    ///
+    /// The reference compiler patches this operand with the exact number of
+    /// fields in the constructor, so a constructor is complete when this many
+    /// fields have been stored.
+    declared: u32,
+    /// Number of fields stored so far, both positional and named.
+    stored: u32,
+    /// Number of positional fields stored so far.
+    positional: u32,
+    /// Whether the constructor has moved on to its second part.
+    second_part: bool,
 }
 
 struct Local {
@@ -145,6 +195,17 @@ impl<'a> Parser<'a> {
                 Op::GetGlobal { string_id } => self.parse_get_global(ip, *string_id),
                 Op::SetLocal { stack_offset } => self.parse_set_local(ip, *stack_offset),
                 Op::SetGlobal { string_id } => self.parse_set_global(ip, *string_id),
+                Op::GetTable => self.parse_get_table(ip),
+                Op::GetDotted { string_id } => self.parse_get_dotted(ip, *string_id),
+                Op::GetIndexed { stack_offset } => self.parse_get_indexed(ip, *stack_offset),
+                Op::PushSelf { string_id } => self.parse_push_self(ip, *string_id),
+                Op::CreateTable { array_size } => self.parse_create_table(ip, *array_size),
+                Op::SetTable {
+                    table_offset,
+                    pop_count,
+                } => self.parse_set_table(ip, *table_offset, *pop_count),
+                Op::SetList { block_index, count } => self.parse_set_list(*block_index, *count),
+                Op::SetMap { count } => self.parse_set_map(*count),
                 Op::Add => self.parse_binary_op(ip, BinOp::Add),
                 Op::AddI { value } => self.parse_add_immediate(ip, *value),
                 Op::Sub => self.parse_binary_op(ip, BinOp::Sub),
@@ -212,16 +273,46 @@ impl<'a> Parser<'a> {
     }
 
     fn push_expr(&mut self, ip: Ip, expr: Expr) -> Result<()> {
+        self.push_slot(ip, Slot::Expr(expr))
+    }
+
+    fn push_slot(&mut self, ip: Ip, slot: Slot) -> Result<()> {
         self.reserve_stack(1)?;
-        self.stack.push(StackValue { origin: ip, expr });
+        self.stack.push(StackValue { origin: ip, slot });
         Ok(())
     }
 
+    /// Pop the top operand-stack slot as a finished expression.
     fn pop_expr(&mut self) -> Result<Expr> {
         self.stack
             .pop()
-            .map(|value| value.expr)
-            .ok_or_else(err_stack_underflow)
+            .ok_or_else(err_stack_underflow)?
+            .into_expr()
+    }
+
+    /// Pop the top `count` slots as finished expressions, bottom slot first.
+    fn pop_exprs(&mut self, count: usize) -> Result<Vec<Expr>> {
+        if count > self.stack.len() {
+            return Err(err_stack_underflow());
+        }
+        self.stack
+            .split_off(self.stack.len() - count)
+            .into_iter()
+            .map(StackValue::into_expr)
+            .collect()
+    }
+
+    /// Look up an entry of the prototype's string constant table.
+    fn string_constant(&self, string_id: u32) -> Result<&'a str> {
+        let proto: &'a Proto = self.proto;
+        let index = usize::try_from(string_id)
+            .map_err(|_| Error::new_parser("string constant index cannot be represented"))?;
+        proto
+            .constants
+            .strings
+            .get(index)
+            .map(String::as_str)
+            .ok_or_else(|| Error::new_parser(format!("string constant {string_id} is missing")))
     }
 
     fn emit_node(&mut self, ip: Ip, node: Node) -> Result<()> {
@@ -327,7 +418,7 @@ impl<'a> Parser<'a> {
                 value.origin,
                 Node::Stmt(Stmt::LocalVar(LocalVar {
                     name: Ident::new(name),
-                    rhs: value.expr,
+                    rhs: value.into_expr()?,
                 })),
             )?;
         }
@@ -343,23 +434,14 @@ impl<'a> Parser<'a> {
         self.reserve_stack(count)?;
         self.stack.extend((0..count).map(|_| StackValue {
             origin: ip,
-            expr: Expr::Literal(Lit::Nil),
+            slot: Slot::Expr(Expr::Literal(Lit::Nil)),
         }));
         Ok(())
     }
 
     fn parse_push_string(&mut self, ip: Ip, string_id: u32) -> Result<()> {
-        let string = self
-            .proto
-            .constants
-            .strings
-            .get(
-                usize::try_from(string_id).map_err(|_| {
-                    Error::new_parser("string constant index cannot be represented")
-                })?,
-            )
-            .ok_or_else(|| Error::new_parser(format!("string constant {string_id} is missing")))?;
-        self.push_expr(ip, Expr::Literal(Lit::Str(string.clone())))
+        let string = self.string_constant(string_id)?;
+        self.push_expr(ip, Expr::Literal(Lit::Str(string.to_owned())))
     }
 
     fn parse_push_number(&mut self, ip: Ip, number_id: u32, negate: bool) -> Result<()> {
@@ -377,37 +459,49 @@ impl<'a> Parser<'a> {
         self.push_expr(ip, Expr::Literal(Lit::Num(number)))
     }
 
-    fn parse_get_local(&mut self, ip: Ip, stack_offset: u32) -> Result<()> {
+    /// Build a read of the local in `stack_offset`.
+    ///
+    /// A read of a slot above the active locals shows that the slot holds an
+    /// undeclared local, so the slots up to it are promoted to declarations
+    /// first.
+    fn local_access(&mut self, ip: Ip, stack_offset: u32) -> Result<Expr> {
         if stack_offset >= self.local_end {
             self.promote_stack_locals(stack_offset, ip)?;
         }
         let name = self.local_name(stack_offset, ip)?;
-        self.push_expr(ip, Expr::Access(Ident::new(name)))
+        Ok(Expr::Access(Ident::new(name)))
+    }
+
+    fn parse_get_local(&mut self, ip: Ip, stack_offset: u32) -> Result<()> {
+        let expr = self.local_access(ip, stack_offset)?;
+        self.push_expr(ip, expr)
     }
 
     fn parse_get_global(&mut self, ip: Ip, string_id: u32) -> Result<()> {
-        let name = self
-            .proto
-            .constants
-            .strings
-            .get(
-                usize::try_from(string_id).map_err(|_| {
-                    Error::new_parser("string constant index cannot be represented")
-                })?,
-            )
-            .ok_or_else(|| Error::new_parser(format!("string constant {string_id} is missing")))?;
+        let name = self.string_constant(string_id)?;
         self.push_expr(ip, Expr::Access(Ident::new(name)))
     }
 
+    /// `OP_SETLOCAL L`: `x -> -`, storing `LOC[l] = x`.
     fn parse_set_local(&mut self, ip: Ip, stack_offset: u32) -> Result<()> {
-        if stack_offset > self.local_end {
+        let rhs = self.pop_expr()?;
+        // A slot above the active locals that is still on the operand stack
+        // holds an undeclared local, such as the `nil` pushed by `local x`
+        // before `x = f()`. Declare it with its initial value, then assign.
+        let undeclared_on_stack = stack_offset
+            .checked_sub(self.local_end)
+            .and_then(|relative| usize::try_from(relative).ok())
+            .is_some_and(|relative| relative < self.stack.len());
+        if undeclared_on_stack {
+            self.promote_stack_locals(stack_offset, ip)?;
+        } else if stack_offset > self.local_end {
             return Error::new_parser(format!(
                 "local stack offset {stack_offset} skips active locals ending at {}",
                 self.local_end
             ))
             .into();
         }
-        let rhs = self.pop_expr()?;
+
         if stack_offset == self.local_end {
             self.declare_local(stack_offset, ip, rhs)?;
         } else {
@@ -415,7 +509,7 @@ impl<'a> Parser<'a> {
             self.emit_node(
                 ip,
                 Node::Stmt(Stmt::Assign(Box::new(Assign {
-                    name: Ident::new(name),
+                    target: Var::Name(Ident::new(name)),
                     rhs,
                 }))),
             )?;
@@ -424,21 +518,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_set_global(&mut self, ip: Ip, string_id: u32) -> Result<()> {
-        let name = self
-            .proto
-            .constants
-            .strings
-            .get(
-                usize::try_from(string_id).map_err(|_| {
-                    Error::new_parser("string constant index cannot be represented")
-                })?,
-            )
-            .ok_or_else(|| Error::new_parser(format!("string constant {string_id} is missing")))?;
+        let name = self.string_constant(string_id)?;
         let rhs = self.pop_expr()?;
         self.emit_node(
             ip,
             Node::Stmt(Stmt::Assign(Box::new(Assign {
-                name: Ident::new(name),
+                target: Var::Name(Ident::new(name)),
                 rhs,
             }))),
         )
@@ -466,7 +551,7 @@ impl<'a> Parser<'a> {
             .retain(|local| local.stack_offset < self.local_end);
 
         for value in popped {
-            if let Expr::Call(call) = value.expr {
+            if let Expr::Call(call) = value.into_expr()? {
                 self.emit_node(ip, Node::Stmt(Stmt::Call(call)))?;
             }
         }
@@ -506,11 +591,7 @@ impl<'a> Parser<'a> {
         if count == 0 {
             return Error::new_parser("CONCAT must consume at least one value").into();
         }
-        if count > self.stack.len() {
-            return Err(err_stack_underflow());
-        }
-        let values = self.stack.split_off(self.stack.len() - count);
-        let mut values = values.into_iter().map(|value| value.expr);
+        let mut values = self.pop_exprs(count)?.into_iter();
         let mut expression = values.next().ok_or_else(err_stack_underflow)?;
         for value in values {
             expression = Expr::Binary(Box::new(BinExpr {
@@ -522,14 +603,23 @@ impl<'a> Parser<'a> {
         self.push_expr(ip, expression)
     }
 
-    fn take_call_operands(&mut self, ip: Ip, stack_offset: u32) -> Result<(Expr, Vec<Expr>)> {
+    /// Take the function and arguments of a call whose function is at
+    /// `stack_offset`, leaving the operand stack below it.
+    ///
+    /// A function pushed by `OP_PUSHSELF` becomes a method call whose
+    /// receiver is the implicit first argument.
+    fn take_call_operands(&mut self, ip: Ip, stack_offset: u32) -> Result<Call> {
         if stack_offset < self.local_end {
             let name = self.local_name(stack_offset, ip)?;
             let args = std::mem::take(&mut self.stack)
                 .into_iter()
-                .map(|value| value.expr)
-                .collect();
-            return Ok((Expr::Access(Ident::new(name)), args));
+                .map(StackValue::into_expr)
+                .collect::<Result<_>>()?;
+            return Ok(Call {
+                name: Expr::Access(Ident::new(name)),
+                method: None,
+                args,
+            });
         }
 
         let relative = usize::try_from(stack_offset - self.local_end)
@@ -540,10 +630,28 @@ impl<'a> Parser<'a> {
             ))
             .into();
         }
-        let values = self.stack.split_off(relative);
-        let mut values = values.into_iter().map(|value| value.expr);
-        let name = values.next().ok_or_else(err_stack_underflow)?;
-        Ok((name, values.collect()))
+        let mut values = self.stack.split_off(relative).into_iter();
+        let function = values.next().ok_or_else(err_stack_underflow)?;
+        let (name, method) = match function.slot {
+            Slot::Method { object, name } => {
+                match values.next() {
+                    Some(StackValue {
+                        slot: Slot::Receiver,
+                        ..
+                    }) => {}
+                    _ => {
+                        return Error::new_parser(
+                            "method call is missing the receiver pushed by OP_PUSHSELF",
+                        )
+                        .into()
+                    }
+                }
+                (object, Some(name))
+            }
+            slot => (StackValue { slot, ..function }.into_expr()?, None),
+        };
+        let args = values.map(StackValue::into_expr).collect::<Result<_>>()?;
+        Ok(Call { name, method, args })
     }
 
     fn parse_call(&mut self, ip: Ip, stack_offset: u32, results: u32) -> Result<()> {
@@ -553,8 +661,7 @@ impl<'a> Parser<'a> {
             ))
             .into();
         }
-        let (name, args) = self.take_call_operands(ip, stack_offset)?;
-        let call = Call { name, args };
+        let call = self.take_call_operands(ip, stack_offset)?;
         if results == 0 {
             self.emit_node(ip, Node::Stmt(Stmt::Call(Box::new(call))))
         } else {
@@ -569,13 +676,10 @@ impl<'a> Parser<'a> {
             ))
             .into();
         }
-        let (name, args) = self.take_call_operands(ip, stack_offset)?;
+        let call = self.take_call_operands(ip, stack_offset)?;
         self.emit_node(
             ip,
-            Node::Stmt(Stmt::Return(vec![Expr::Call(Box::new(Call {
-                name,
-                args,
-            }))])),
+            Node::Stmt(Stmt::Return(vec![Expr::Call(Box::new(call))])),
         )
     }
 
@@ -586,11 +690,9 @@ impl<'a> Parser<'a> {
                 let name = self.local_name(offset, ip)?;
                 values.push(Expr::Access(Ident::new(name)));
             }
-            values.extend(
-                std::mem::take(&mut self.stack)
-                    .into_iter()
-                    .map(|value| value.expr),
-            );
+            for value in std::mem::take(&mut self.stack) {
+                values.push(value.into_expr()?);
+            }
         } else {
             let relative = usize::try_from(stack_offset - self.local_end)
                 .map_err(|_| Error::new_parser("return stack offset cannot be represented"))?;
@@ -600,12 +702,9 @@ impl<'a> Parser<'a> {
                 ))
                 .into();
             }
-            values.extend(
-                self.stack
-                    .split_off(relative)
-                    .into_iter()
-                    .map(|value| value.expr),
-            );
+            for value in self.stack.split_off(relative) {
+                values.push(value.into_expr()?);
+            }
         }
         self.emit_node(ip, Node::Stmt(Stmt::Return(values)))
     }
@@ -643,6 +742,246 @@ impl<'a> Parser<'a> {
             }
             .into(),
         )
+    }
+}
+
+/// Table operations.
+///
+/// Stack effects follow `lopcodes.h`, with the stack top on the right.
+impl<'a> Parser<'a> {
+    /// `OP_GETTABLE`: `t i -> t[i]`.
+    fn parse_get_table(&mut self, ip: Ip) -> Result<()> {
+        if self.stack.len() < 2 {
+            return Err(err_stack_underflow());
+        }
+        let key = self.pop_expr()?;
+        let table = self.pop_expr()?;
+        self.push_expr(ip, Expr::Index(Box::new(Index { table, key })))
+    }
+
+    /// `OP_GETDOTTED K`: `t -> t[KSTR[k]]`.
+    ///
+    /// The compiler fuses `OP_PUSHSTRING; OP_GETTABLE` into this, so it
+    /// covers both `t.name` and `t["any string"]`.
+    fn parse_get_dotted(&mut self, ip: Ip, string_id: u32) -> Result<()> {
+        let key = Expr::Literal(Lit::Str(self.string_constant(string_id)?.to_owned()));
+        let table = self.pop_expr()?;
+        self.push_expr(ip, Expr::Index(Box::new(Index { table, key })))
+    }
+
+    /// `OP_GETINDEXED L`: `t -> t[LOC[l]]`.
+    ///
+    /// The compiler fuses `OP_GETLOCAL; OP_GETTABLE` into this.
+    fn parse_get_indexed(&mut self, ip: Ip, stack_offset: u32) -> Result<()> {
+        // Resolve the local before popping the table: promoting undeclared
+        // locals relies on the table still occupying its stack slot.
+        let key = self.local_access(ip, stack_offset)?;
+        let table = self.pop_expr()?;
+        self.push_expr(ip, Expr::Index(Box::new(Index { table, key })))
+    }
+
+    /// `OP_PUSHSELF K`: `t -> t[KSTR[k]] t`.
+    ///
+    /// Emitted only for method calls `t:name(...)`; the two slots are
+    /// resolved by the call that consumes them.
+    fn parse_push_self(&mut self, ip: Ip, string_id: u32) -> Result<()> {
+        let name = Ident::new(self.string_constant(string_id)?);
+        let object = self.pop_expr()?;
+        self.reserve_stack(2)?;
+        self.push_slot(ip, Slot::Method { object, name })?;
+        self.push_slot(ip, Slot::Receiver)
+    }
+
+    /// `OP_CREATETABLE U`: `- -> {}`, where `U` is the constructor's field
+    /// count.
+    fn parse_create_table(&mut self, ip: Ip, declared: u32) -> Result<()> {
+        self.push_slot(
+            ip,
+            Slot::Table(TableBuilder {
+                cons: TableCons::default(),
+                declared,
+                stored: 0,
+                positional: 0,
+                second_part: false,
+            }),
+        )
+    }
+
+    /// `OP_SETTABLE A B`: `t i a_(A-3)..a_1 v -> (pops B values)`, storing
+    /// `t[i] = v` where `t` is at stack position `top - A`.
+    ///
+    /// An assignment statement `t[i] = v` emits `A = 3, B = 3`; the compiler
+    /// merges a following `OP_POP n` into `B = 3 + n`. Values between the key
+    /// and `v` (`A > 3`) only occur in multiple assignments such as
+    /// `t.x, y = 1, 2`, which need statement-level analysis that is not
+    /// implemented yet.
+    fn parse_set_table(&mut self, ip: Ip, table_offset: u32, pop_count: u32) -> Result<()> {
+        if table_offset != 3 {
+            return Error::new_parser(format!(
+                "SETTABLE with the table {table_offset} slots below the top \
+                 (multiple assignment) is not supported"
+            ))
+            .into();
+        }
+        if pop_count < 3 {
+            return Error::new_parser(format!(
+                "SETTABLE pops {pop_count} values but must pop its table, key and value"
+            ))
+            .into();
+        }
+        let mut operands = self.pop_exprs(3)?.into_iter();
+        let (Some(table), Some(key), Some(rhs)) =
+            (operands.next(), operands.next(), operands.next())
+        else {
+            return Err(err_stack_underflow());
+        };
+        self.emit_node(
+            ip,
+            Node::Stmt(Stmt::Assign(Box::new(Assign {
+                target: Var::Index(Box::new(Index { table, key })),
+                rhs,
+            }))),
+        )?;
+        match pop_count - 3 {
+            0 => Ok(()),
+            extra => self.parse_pop(ip, extra),
+        }
+    }
+
+    /// `OP_SETLIST A B`: `t v_1..v_B -> t`, storing `t[A * FPF + i] = v_i`
+    /// for each `i` in `1..=B` into a constructor.
+    fn parse_set_list(&mut self, block_index: u32, count: u32) -> Result<()> {
+        if count == 0 {
+            return Error::new_parser("SETLIST must store at least one value").into();
+        }
+        let count = usize::try_from(count)
+            .map_err(|_| Error::new_parser("SETLIST count cannot be represented"))?;
+        if self.stack.len() <= count {
+            return Err(err_stack_underflow());
+        }
+        let values = self.pop_exprs(count)?;
+        let builder = self.top_table_builder("SETLIST")?;
+
+        let first_index = block_index
+            .checked_mul(LFIELDS_PER_FLUSH)
+            .ok_or_else(|| Error::new_parser("SETLIST block index overflows"))?;
+        if first_index != builder.positional {
+            return Error::new_parser(format!(
+                "SETLIST block {block_index} stores from index {} but the constructor \
+                 has {} positional fields",
+                u64::from(first_index) + 1,
+                builder.positional
+            ))
+            .into();
+        }
+        for value in values {
+            builder.push_field(Field::Positional(value))?;
+        }
+        Ok(())
+    }
+
+    /// `OP_SETMAP U`: `t k_1 v_1..k_U v_U -> t`, storing `t[k_i] = v_i` into a
+    /// constructor.
+    fn parse_set_map(&mut self, count: u32) -> Result<()> {
+        if count == 0 {
+            return Error::new_parser("SETMAP must store at least one pair").into();
+        }
+        let value_count = usize::try_from(count)
+            .ok()
+            .and_then(|count| count.checked_mul(2))
+            .ok_or_else(|| Error::new_parser("SETMAP count cannot be represented"))?;
+        if self.stack.len() <= value_count {
+            return Err(err_stack_underflow());
+        }
+        let mut values = self.pop_exprs(value_count)?.into_iter();
+        let builder = self.top_table_builder("SETMAP")?;
+        while let (Some(key), Some(value)) = (values.next(), values.next()) {
+            builder.push_field(Field::Named { key, value })?;
+        }
+        Ok(())
+    }
+
+    /// Borrow the constructor on top of the operand stack.
+    fn top_table_builder(&mut self, opcode: &str) -> Result<&mut TableBuilder> {
+        match self.stack.last_mut() {
+            Some(StackValue {
+                slot: Slot::Table(builder),
+                ..
+            }) => Ok(builder),
+            Some(_) => Error::new_parser(format!(
+                "{opcode} target is not a table created by CREATETABLE"
+            ))
+            .into(),
+            None => Err(err_stack_underflow()),
+        }
+    }
+}
+
+impl StackValue {
+    /// Convert the slot into a finished expression.
+    ///
+    /// Fails for slots that only a specific instruction may consume: a
+    /// constructor that has not stored all of its declared fields, or the
+    /// slots of a method call.
+    fn into_expr(self) -> Result<Expr> {
+        match self.slot {
+            Slot::Expr(expr) => Ok(expr),
+            Slot::Table(builder) => builder.finish(),
+            Slot::Method { .. } | Slot::Receiver => Error::new_parser(format!(
+                "method value pushed by PUSHSELF at ip{} is used outside a call",
+                self.origin
+            ))
+            .into(),
+        }
+    }
+}
+
+impl TableBuilder {
+    /// Append a field in source order.
+    ///
+    /// Lua 4.0 constructors have at most one positional and one named part
+    /// (`{1, 2; x = 3}` or `{x = 3; 1, 2}`), so the field kind may change at
+    /// most once.
+    fn push_field(&mut self, field: Field) -> Result<()> {
+        if self.stored >= self.declared {
+            return Error::new_parser(format!(
+                "table constructor stores more than its {} declared fields",
+                self.declared
+            ))
+            .into();
+        }
+        let changes_kind = self
+            .cons
+            .fields
+            .last()
+            .is_some_and(|last| last.is_positional() != field.is_positional());
+        if changes_kind {
+            if self.second_part {
+                return Error::new_parser(
+                    "table constructor has more than one positional and one named part",
+                )
+                .into();
+            }
+            self.second_part = true;
+        }
+        if field.is_positional() {
+            self.positional += 1;
+        }
+        self.stored += 1;
+        self.cons.fields.push(field);
+        Ok(())
+    }
+
+    /// Finish the constructor, checking that every declared field was stored.
+    fn finish(self) -> Result<Expr> {
+        if self.stored != self.declared {
+            return Error::new_parser(format!(
+                "table constructor declares {} fields but stores {}",
+                self.declared, self.stored
+            ))
+            .into();
+        }
+        Ok(Expr::Table(Box::new(self.cons)))
     }
 }
 

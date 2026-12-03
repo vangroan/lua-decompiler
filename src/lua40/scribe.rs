@@ -2,10 +2,43 @@
 use std::fmt::Write as FmtWrite;
 
 use super::ast::{
-    Assign, BinExpr, BinOp, Block, Call, CondExpr, CondOp, Expr, Ident, IfBlock, Lit, LocalVar,
-    Node, Stmt, Syntax, UnaryExpr, UnaryOp,
+    Assign, BinExpr, BinOp, Block, Call, CondExpr, CondOp, Expr, Field, Ident, IfBlock, Index, Lit,
+    LocalVar, Node, Stmt, Syntax, TableCons, UnaryExpr, UnaryOp, Var,
 };
 use crate::errors::{Error, Result};
+
+/// Reserved words of Lua 4.0, which cannot be used as names.
+///
+/// Taken from `token2string` in the reference `llex.c`. Lua 4.0 has no `in`,
+/// `true` or `false` keywords.
+const RESERVED_WORDS: [&str; 18] = [
+    "and", "break", "do", "else", "elseif", "end", "for", "function", "if", "local", "nil", "not",
+    "or", "repeat", "return", "then", "until", "while",
+];
+
+/// Check whether a string can be written as a bare Lua 4.0 name.
+///
+/// Such strings can use the `t.name` and `{name = v}` sugar instead of
+/// `t["name"]` and `{["name"] = v}`. The reference lexer accepts
+/// locale-dependent letters; only ASCII is accepted here so the output does
+/// not depend on the locale it is compiled under.
+fn is_lua_name(text: &str) -> bool {
+    let mut chars = text.chars();
+    let starts_name = chars
+        .next()
+        .is_some_and(|first| first == '_' || first.is_ascii_alphabetic());
+    starts_name
+        && chars.all(|rest| rest == '_' || rest.is_ascii_alphanumeric())
+        && !RESERVED_WORDS.contains(&text)
+}
+
+/// Return the key as a name when it can be written with name sugar.
+fn key_as_name(key: &Expr) -> Option<&str> {
+    match key {
+        Expr::Literal(Lit::Str(text)) if is_lua_name(text) => Some(text),
+        _ => None,
+    }
+}
 
 pub struct Scribe {
     level: u32,
@@ -86,8 +119,77 @@ impl Scribe {
             Expr::Literal(lit) => self.fmt_lit(f, lit),
             Expr::Unary(unary_expr) => self.fmt_unary_expr(f, unary_expr),
             Expr::Binary(bin_expr) => self.fmt_binary_expr(f, bin_expr),
-            Expr::Call(call) => self.fmt_call(f, &*call),
+            Expr::Call(call) => self.fmt_call(f, call),
+            Expr::Index(index) => self.fmt_index(f, index),
+            Expr::Table(table) => self.fmt_table(f, table),
         }
+    }
+
+    /// Format the expression that a call or index operation applies to.
+    ///
+    /// Lua 4.0 only allows calls and indexing after a name, an upvalue, or
+    /// another call or index (`var_or_func` in the reference `lparser.c`).
+    /// Unlike Lua 5, a parenthesized expression cannot be indexed, so other
+    /// expressions have no valid source form here.
+    fn fmt_prefix_expr(&mut self, f: &mut impl FmtWrite, expr: &Expr) -> Result<()> {
+        match expr {
+            Expr::Access(_) | Expr::Call(_) | Expr::Index(_) => self.fmt_expr(f, expr),
+            Expr::Literal(_) | Expr::Unary(_) | Expr::Binary(_) | Expr::Table(_) => {
+                Error::new_parser(
+                    "Lua 4.0 can only call or index a name, a field, or a call result",
+                )
+                .into()
+            }
+        }
+    }
+
+    fn fmt_index(&mut self, f: &mut impl FmtWrite, index: &Index) -> Result<()> {
+        self.fmt_prefix_expr(f, &index.table)?;
+        match key_as_name(&index.key) {
+            Some(name) => write!(f, ".{name}")?,
+            None => {
+                write!(f, "[")?;
+                self.fmt_expr(f, &index.key)?;
+                write!(f, "]")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Format a table constructor on one line.
+    ///
+    /// Fields are separated by `, `; the switch between the positional and
+    /// the named part is written as `; `, as Lua 4.0 requires.
+    fn fmt_table(&mut self, f: &mut impl FmtWrite, table: &TableCons) -> Result<()> {
+        write!(f, "{{")?;
+        let mut previous: Option<&Field> = None;
+        for field in &table.fields {
+            if let Some(previous) = previous {
+                if previous.is_positional() == field.is_positional() {
+                    write!(f, ", ")?;
+                } else {
+                    write!(f, "; ")?;
+                }
+            }
+            match field {
+                Field::Positional(value) => self.fmt_expr(f, value)?,
+                Field::Named { key, value } => {
+                    match key_as_name(key) {
+                        Some(name) => write!(f, "{name}")?,
+                        None => {
+                            write!(f, "[")?;
+                            self.fmt_expr(f, key)?;
+                            write!(f, "]")?;
+                        }
+                    }
+                    write!(f, " = ")?;
+                    self.fmt_expr(f, value)?;
+                }
+            }
+            previous = Some(field);
+        }
+        write!(f, "}}")?;
+        Ok(())
     }
 
     fn fmt_access(&mut self, f: &mut impl FmtWrite, ident: &Ident) -> Result<()> {
@@ -180,7 +282,17 @@ impl Scribe {
     }
 
     fn fmt_call(&mut self, f: &mut impl FmtWrite, call: &Call) -> Result<()> {
-        self.fmt_expr(f, &call.name)?;
+        self.fmt_prefix_expr(f, &call.name)?;
+        if let Some(method) = &call.method {
+            if !is_lua_name(method.as_str()) {
+                return Error::new_parser(format!(
+                    "method name {:?} is not a valid Lua name",
+                    method.as_str()
+                ))
+                .into();
+            }
+            write!(f, ":{method}")?;
+        }
         write!(f, "(")?;
         for (i, arg) in call.args.iter().enumerate() {
             if i != 0 {
@@ -193,8 +305,12 @@ impl Scribe {
     }
 
     fn fmt_assign(&mut self, f: &mut impl FmtWrite, assign: &Assign) -> Result<()> {
-        let Assign { name, rhs } = assign;
-        write!(f, "{name} = ")?;
+        let Assign { target, rhs } = assign;
+        match target {
+            Var::Name(name) => write!(f, "{name}")?,
+            Var::Index(index) => self.fmt_index(f, index)?,
+        }
+        write!(f, " = ")?;
         self.fmt_expr(f, rhs)?;
         writeln!(f)?;
         Ok(())

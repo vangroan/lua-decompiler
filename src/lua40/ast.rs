@@ -53,10 +53,24 @@ pub struct LocalVar {
     pub rhs: Expr,
 }
 
+/// Assignment of one value to an existing variable.
+///
+/// ```lua
+/// {target} = {rhs}
+/// ```
 #[derive(Debug)]
 pub struct Assign {
-    pub name: Ident,
+    pub target: Var,
     pub rhs: Expr,
+}
+
+/// Assignable location: the left-hand side of an assignment.
+#[derive(Debug)]
+pub enum Var {
+    /// Local or global variable named directly.
+    Name(Ident),
+    /// Table field, `table[key]` or `table.key`.
+    Index(Box<Index>),
 }
 
 /// `if` conditional block statement.
@@ -114,6 +128,10 @@ pub enum Expr {
     Unary(Box<UnaryExpr>),
     Binary(Box<BinExpr>),
     Call(Box<Call>),
+    /// Table field read, `table[key]` or `table.key`.
+    Index(Box<Index>),
+    /// Table constructor, `{ ... }`.
+    Table(Box<TableCons>),
 }
 
 #[derive(Debug)]
@@ -154,10 +172,53 @@ pub enum BinOp {
     Concat,
 }
 
+/// Function call.
+///
+/// When `method` is present the call is a method call: `name` is the
+/// receiver object, which Lua passes as the implicit first argument.
+///
+/// ```lua
+/// {name}({args})
+/// {name}:{method}({args})
+/// ```
 #[derive(Debug)]
 pub struct Call {
     pub name: Expr,
+    pub method: Option<Ident>,
     pub args: Vec<Expr>,
+}
+
+/// Indexing of a table by a key.
+///
+/// The Scribe renders a string key that is a valid Lua name with dot syntax,
+/// so `t["x"]` and `t.x` share one representation; they compile to the same
+/// bytecode.
+#[derive(Debug)]
+pub struct Index {
+    pub table: Expr,
+    pub key: Expr,
+}
+
+/// Table constructor expression.
+///
+/// Fields are kept in source order. Lua 4.0 constructors have at most two
+/// parts, one positional and one named, separated by `;`:
+///
+/// ```lua
+/// {1, 2; x = 3, ["y z"] = 4}
+/// ```
+#[derive(Debug, Default)]
+pub struct TableCons {
+    pub fields: Vec<Field>,
+}
+
+/// One field of a [`TableCons`].
+#[derive(Debug)]
+pub enum Field {
+    /// List item, stored at the next integer index starting from 1.
+    Positional(Expr),
+    /// Record item, `key = value` or `[key] = value`.
+    Named { key: Expr, value: Expr },
 }
 
 // ============================================================================
@@ -251,6 +312,14 @@ impl Node {
     #[inline(always)]
     pub fn is_complete(&self) -> bool {
         !self.is_partial()
+    }
+}
+
+impl Field {
+    /// Check whether the field belongs to the positional (list) part.
+    #[inline(always)]
+    pub fn is_positional(&self) -> bool {
+        matches!(self, Field::Positional(_))
     }
 }
 
