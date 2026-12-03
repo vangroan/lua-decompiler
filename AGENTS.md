@@ -35,6 +35,9 @@ control-flow offsets are part of the implementation contract.
 - `src/lua40/scribe.rs` - AST-to-Lua source formatter.
 - `src/lua40/control_flow_tests.rs` - end-to-end control-flow fixtures.
 - `src/bin/luad.rs` - `luad` command-line entry point.
+- `tools/luac40/` - workspace member that builds the reference Lua 4.0 compiler
+  (`luac`) from `vendor/lua40` with the `cc` crate. It needs a C compiler, so it
+  is not a default member; the binary lands in `target/` and is never committed.
 - `vendor/lua40/` - Lua 4.0 reference source and documentation. Consult it when
   implementing or verifying language semantics, but do not copy code into this
   repository unless its public-domain provenance and licensing are clear.
@@ -330,6 +333,18 @@ use `cargo test <test_name>`.
 If a command is unavailable or the baseline does not compile, report the exact
 failure instead of masking it. Do not change unrelated code to make a broken
 baseline green.
+
+To check that decompiled source compiles back to the original bytecode, build
+the reference compiler and compare instruction listings:
+
+```powershell
+cargo build -p luac40 --release
+target/release/luac40 -s -o recompiled.out decompiled.lua
+cargo run --bin luad -- --disassemble recompiled.out
+```
+
+On Windows this uses the MSVC build tools that the Rust MSVC toolchain already
+requires; elsewhere it uses the system C compiler.
 
 For CLI validation:
 
