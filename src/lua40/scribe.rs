@@ -44,6 +44,12 @@ pub struct Scribe {
     level: u32,
 }
 
+impl Default for Scribe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Scribe {
     pub fn new() -> Self {
         Self { level: 0 }
@@ -84,9 +90,7 @@ impl Scribe {
             Node::Stmt(stmt) => self.fmt_stmt(f, stmt),
             // FIXME: Some expressions are valid statements, like Call. Can we detect this and wrap them in stmt?
             Node::Expr(expr) => self.fmt_expr(f, expr),
-            Node::Partial(_) => {
-                Err(Error::new_parser("cannot format an incomplete syntax node").into())
-            }
+            Node::Partial(_) => Err(Error::new_parser("cannot format an incomplete syntax node")),
         }
     }
 
@@ -203,9 +207,9 @@ impl Scribe {
             Lit::Int(value) => write!(f, "{}", value)?,
             Lit::Num(value) => {
                 if !value.is_finite() {
-                    return Err(
-                        Error::new_parser("cannot format a non-finite numeric literal").into(),
-                    );
+                    return Err(Error::new_parser(
+                        "cannot format a non-finite numeric literal",
+                    ));
                 }
                 write!(f, "{value:?}")?;
             }

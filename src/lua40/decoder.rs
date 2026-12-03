@@ -20,7 +20,10 @@ use crate::reader::{Endian, NumberType};
 const LUA_VERSION: u8 = 0x40;
 const ID_CHUNK: u8 = 27;
 const SIGNATURE: &str = "Lua";
-const TEST_NUMBER: f64 = 3.14159265358979323846E8;
+/// Check value written after the header, `TEST_NUMBER` in the reference
+/// `lundump.h`: `3.14159265358979323846E8`, written with the digits that `f64`
+/// can hold.
+const TEST_NUMBER: f64 = 3.141_592_653_589_793_4E8;
 
 const U16_BYTES: usize = 2;
 const U32_BYTES: usize = 4;
@@ -952,7 +955,7 @@ impl<'a> Decoder<'a> {
         max_stack: u32,
     ) -> Result<Box<[Op]>> {
         let instruction_size = usize::from(self.header.size_instr);
-        if code.len() % instruction_size != 0 {
+        if !code.len().is_multiple_of(instruction_size) {
             return Error::new_decoder(format!(
                 "{path} code length {} is not a multiple of instruction size {instruction_size}",
                 code.len()
@@ -1039,9 +1042,11 @@ impl<'a> Decoder<'a> {
                 if usize::try_from(*prototype_id)
                     .map_or(true, |index| index >= constants.protos.len())
                 {
-                    return Err(
-                        invalid_index("prototype", *prototype_id, constants.protos.len()).into(),
-                    );
+                    return Err(invalid_index(
+                        "prototype",
+                        *prototype_id,
+                        constants.protos.len(),
+                    ));
                 }
             }
             Op::Return { stack_offset } => {
@@ -1433,36 +1438,59 @@ mod tests {
         }
     }
 
-    fn make_chunk(
+    /// Header dimensions of a fixture chunk.
+    #[derive(Clone, Copy)]
+    struct Layout {
         endianess: Endian,
         size_int: u8,
         size_t: u8,
         size_instr: u8,
         size_number: u8,
+    }
+
+    impl Layout {
+        const fn new(
+            endianess: Endian,
+            size_int: u8,
+            size_t: u8,
+            size_instr: u8,
+            size_number: u8,
+        ) -> Self {
+            Self {
+                endianess,
+                size_int,
+                size_t,
+                size_instr,
+                size_number,
+            }
+        }
+
+        fn append_int(self, bytes: &mut Vec<u8>, value: u64) {
+            append_integer(bytes, value, usize::from(self.size_int), self.endianess);
+        }
+
+        fn append_number(self, bytes: &mut Vec<u8>, number: f64) {
+            match (self.endianess, self.size_number) {
+                (Endian::Little, 4) => bytes.extend_from_slice(&(number as f32).to_le_bytes()),
+                (Endian::Big, 4) => bytes.extend_from_slice(&(number as f32).to_be_bytes()),
+                (Endian::Little, 8) => bytes.extend_from_slice(&number.to_le_bytes()),
+                (Endian::Big, 8) => bytes.extend_from_slice(&number.to_be_bytes()),
+                _ => panic!("test number width must be 4 or 8"),
+            }
+        }
+    }
+
+    fn make_chunk(
+        layout: Layout,
         source: Option<&[u8]>,
         numbers: &[f64],
         instructions: &[u64],
     ) -> Vec<u8> {
-        make_chunk_with_tables(
-            endianess,
-            size_int,
-            size_t,
-            size_instr,
-            size_number,
-            source,
-            &[],
-            numbers,
-            &[],
-            instructions,
-        )
+        make_chunk_with_tables(layout, source, &[], numbers, &[], instructions)
     }
 
     fn make_chunk_with_tables(
-        endianess: Endian,
-        size_int: u8,
-        size_t: u8,
-        size_instr: u8,
-        size_number: u8,
+        layout: Layout,
         source: Option<&[u8]>,
         strings: &[&[u8]],
         numbers: &[f64],
@@ -1475,33 +1503,23 @@ mod tests {
             b'u',
             b'a',
             LUA_VERSION,
-            match endianess {
+            match layout.endianess {
                 Endian::Big => 0,
                 Endian::Little => 1,
             },
-            size_int,
-            size_t,
-            size_instr,
-            size_instr * 8,
+            layout.size_int,
+            layout.size_t,
+            layout.size_instr,
+            layout.size_instr * 8,
             6,
-            if size_instr == 2 { 4 } else { 9 },
-            size_number,
+            if layout.size_instr == 2 { 4 } else { 9 },
+            layout.size_number,
         ];
-        match (endianess, size_number) {
-            (Endian::Little, 4) => bytes.extend_from_slice(&(TEST_NUMBER as f32).to_le_bytes()),
-            (Endian::Big, 4) => bytes.extend_from_slice(&(TEST_NUMBER as f32).to_be_bytes()),
-            (Endian::Little, 8) => bytes.extend_from_slice(&TEST_NUMBER.to_le_bytes()),
-            (Endian::Big, 8) => bytes.extend_from_slice(&TEST_NUMBER.to_be_bytes()),
-            _ => panic!("test number width must be 4 or 8"),
-        }
+        layout.append_number(&mut bytes, TEST_NUMBER);
 
         append_function(
             &mut bytes,
-            endianess,
-            size_int,
-            size_t,
-            size_instr,
-            size_number,
+            layout,
             source,
             strings,
             numbers,
@@ -1512,11 +1530,7 @@ mod tests {
     }
 
     fn make_function(
-        endianess: Endian,
-        size_int: u8,
-        size_t: u8,
-        size_instr: u8,
-        size_number: u8,
+        layout: Layout,
         source: Option<&[u8]>,
         strings: &[&[u8]],
         numbers: &[f64],
@@ -1526,11 +1540,7 @@ mod tests {
         let mut bytes = Vec::new();
         append_function(
             &mut bytes,
-            endianess,
-            size_int,
-            size_t,
-            size_instr,
-            size_number,
+            layout,
             source,
             strings,
             numbers,
@@ -1542,65 +1552,41 @@ mod tests {
 
     fn append_function(
         bytes: &mut Vec<u8>,
-        endianess: Endian,
-        size_int: u8,
-        size_t: u8,
-        size_instr: u8,
-        size_number: u8,
+        layout: Layout,
         source: Option<&[u8]>,
         strings: &[&[u8]],
         numbers: &[f64],
         prototypes: &[Vec<u8>],
         instructions: &[u64],
     ) {
-        append_string(bytes, source, usize::from(size_t), endianess);
-        append_integer(bytes, 0, usize::from(size_int), endianess);
-        append_integer(bytes, 0, usize::from(size_int), endianess);
+        let size_t = usize::from(layout.size_t);
+        append_string(bytes, source, size_t, layout.endianess);
+        layout.append_int(bytes, 0);
+        layout.append_int(bytes, 0);
         bytes.push(0);
-        append_integer(bytes, 2, usize::from(size_int), endianess);
-        append_integer(bytes, 0, usize::from(size_int), endianess);
-        append_integer(bytes, 0, usize::from(size_int), endianess);
-        append_integer(
-            bytes,
-            strings.len() as u64,
-            usize::from(size_int),
-            endianess,
-        );
+        layout.append_int(bytes, 2);
+        layout.append_int(bytes, 0);
+        layout.append_int(bytes, 0);
+        layout.append_int(bytes, strings.len() as u64);
         for string in strings {
-            append_string(bytes, Some(string), usize::from(size_t), endianess);
+            append_string(bytes, Some(string), size_t, layout.endianess);
         }
-        append_integer(
-            bytes,
-            numbers.len() as u64,
-            usize::from(size_int),
-            endianess,
-        );
+        layout.append_int(bytes, numbers.len() as u64);
         for number in numbers {
-            match (endianess, size_number) {
-                (Endian::Little, 4) => bytes.extend_from_slice(&(*number as f32).to_le_bytes()),
-                (Endian::Big, 4) => bytes.extend_from_slice(&(*number as f32).to_be_bytes()),
-                (Endian::Little, 8) => bytes.extend_from_slice(&number.to_le_bytes()),
-                (Endian::Big, 8) => bytes.extend_from_slice(&number.to_be_bytes()),
-                _ => panic!("test number width must be 4 or 8"),
-            }
+            layout.append_number(bytes, *number);
         }
-        append_integer(
-            bytes,
-            prototypes.len() as u64,
-            usize::from(size_int),
-            endianess,
-        );
+        layout.append_int(bytes, prototypes.len() as u64);
         for prototype in prototypes {
             bytes.extend_from_slice(prototype);
         }
-        append_integer(
-            bytes,
-            instructions.len() as u64,
-            usize::from(size_int),
-            endianess,
-        );
+        layout.append_int(bytes, instructions.len() as u64);
         for instruction in instructions {
-            append_integer(bytes, *instruction, usize::from(size_instr), endianess);
+            append_integer(
+                bytes,
+                *instruction,
+                usize::from(layout.size_instr),
+                layout.endianess,
+            );
         }
     }
 
@@ -1624,7 +1610,12 @@ mod tests {
     #[test]
     fn decodes_little_and_big_endian_chunks() {
         for endianess in [Endian::Little, Endian::Big] {
-            let chunk = make_chunk(endianess, 4, 4, 4, 8, Some(b"fixture"), &[], &[0]);
+            let chunk = make_chunk(
+                Layout::new(endianess, 4, 4, 4, 8),
+                Some(b"fixture"),
+                &[],
+                &[0],
+            );
             let proto = decode(&chunk).expect("valid chunk should decode");
             assert_eq!(proto.source, "fixture");
             assert!(matches!(proto.ops.last(), Some(Op::End)));
@@ -1633,7 +1624,12 @@ mod tests {
 
     #[test]
     fn honors_declared_integer_size_t_instruction_and_number_widths() {
-        let chunk = make_chunk(Endian::Little, 2, 2, 2, 4, Some(b"narrow"), &[12.5], &[0]);
+        let chunk = make_chunk(
+            Layout::new(Endian::Little, 2, 2, 2, 4),
+            Some(b"narrow"),
+            &[12.5],
+            &[0],
+        );
         let proto = decode(&chunk).expect("valid narrow chunk should decode");
 
         assert_eq!(proto.source, "narrow");
@@ -1645,11 +1641,7 @@ mod tests {
         for endianess in [Endian::Little, Endian::Big] {
             for size_number in [4, 8] {
                 let chunk = make_chunk(
-                    endianess,
-                    4,
-                    4,
-                    4,
-                    size_number,
+                    Layout::new(endianess, 4, 4, 4, size_number),
                     Some(b"number"),
                     &[12.5],
                     &[0],
@@ -1662,18 +1654,28 @@ mod tests {
 
     #[test]
     fn accepts_null_source_and_empty_strings() {
-        let null_source = make_chunk(Endian::Little, 4, 4, 4, 8, None, &[], &[0]);
+        let null_source = make_chunk(Layout::new(Endian::Little, 4, 4, 4, 8), None, &[], &[0]);
         let proto = decode(&null_source).expect("null source should decode");
         assert!(proto.source.is_empty());
 
-        let empty_string = make_chunk(Endian::Little, 4, 4, 4, 8, Some(b""), &[], &[0]);
+        let empty_string = make_chunk(
+            Layout::new(Endian::Little, 4, 4, 4, 8),
+            Some(b""),
+            &[],
+            &[0],
+        );
         let proto = decode(&empty_string).expect("empty source should decode");
         assert!(proto.source.is_empty());
     }
 
     #[test]
     fn preserves_negative_line_defined_metadata() {
-        let mut chunk = make_chunk(Endian::Little, 4, 4, 4, 8, Some(b"x"), &[], &[0]);
+        let mut chunk = make_chunk(
+            Layout::new(Endian::Little, 4, 4, 4, 8),
+            Some(b"x"),
+            &[],
+            &[0],
+        );
         let line_defined = 21 + 4 + 2;
         chunk[line_defined..line_defined + 4].copy_from_slice(&(-1i32).to_le_bytes());
 
@@ -1684,7 +1686,12 @@ mod tests {
 
     #[test]
     fn preserves_signed_line_information() {
-        let mut chunk = make_chunk(Endian::Little, 4, 4, 4, 8, Some(b"x"), &[], &[0]);
+        let mut chunk = make_chunk(
+            Layout::new(Endian::Little, 4, 4, 4, 8),
+            Some(b"x"),
+            &[],
+            &[0],
+        );
         let line_count = 21 + 4 + 2 + 4 + 4 + 1 + 4 + 4;
         chunk[line_count..line_count + 4].copy_from_slice(&1u32.to_le_bytes());
         chunk.splice(line_count + 4..line_count + 4, (-1i32).to_le_bytes());
@@ -1696,20 +1703,33 @@ mod tests {
 
     #[test]
     fn reports_truncated_input_and_impossible_counts() {
-        let mut truncated = make_chunk(Endian::Little, 4, 4, 4, 8, Some(b"x"), &[], &[0]);
+        let mut truncated = make_chunk(
+            Layout::new(Endian::Little, 4, 4, 4, 8),
+            Some(b"x"),
+            &[],
+            &[0],
+        );
         truncated.pop();
         let error = decode(&truncated).expect_err("truncated code must fail");
         assert!(error.to_string().contains("main instructions"));
 
-        let mut negative_local_count =
-            make_chunk(Endian::Little, 4, 4, 4, 8, Some(b"x"), &[], &[0]);
+        let mut negative_local_count = make_chunk(
+            Layout::new(Endian::Little, 4, 4, 4, 8),
+            Some(b"x"),
+            &[],
+            &[0],
+        );
         let local_count = 21 + 4 + 2 + 4 + 4 + 1 + 4;
         negative_local_count[local_count..local_count + 4].copy_from_slice(&(-1i32).to_le_bytes());
         let error = decode(&negative_local_count).expect_err("negative count must fail");
         assert!(error.to_string().contains("main locals count"));
 
-        let mut oversized_local_count =
-            make_chunk(Endian::Little, 4, 4, 4, 8, Some(b"x"), &[], &[0]);
+        let mut oversized_local_count = make_chunk(
+            Layout::new(Endian::Little, 4, 4, 4, 8),
+            Some(b"x"),
+            &[],
+            &[0],
+        );
         oversized_local_count[local_count..local_count + 4]
             .copy_from_slice(&i32::MAX.to_le_bytes());
         let error = decode(&oversized_local_count).expect_err("impossible count must fail");
@@ -1718,17 +1738,32 @@ mod tests {
 
     #[test]
     fn rejects_invalid_headers_and_trailing_bytes() {
-        let mut invalid_width = make_chunk(Endian::Little, 4, 4, 4, 8, Some(b"x"), &[], &[0]);
+        let mut invalid_width = make_chunk(
+            Layout::new(Endian::Little, 4, 4, 4, 8),
+            Some(b"x"),
+            &[],
+            &[0],
+        );
         invalid_width[9] = 31;
         let error = decode(&invalid_width).expect_err("inconsistent widths must fail");
         assert!(error.to_string().contains("instruction argument width"));
 
-        let mut invalid_endian = make_chunk(Endian::Little, 4, 4, 4, 8, Some(b"x"), &[], &[0]);
+        let mut invalid_endian = make_chunk(
+            Layout::new(Endian::Little, 4, 4, 4, 8),
+            Some(b"x"),
+            &[],
+            &[0],
+        );
         invalid_endian[5] = 2;
         let error = decode(&invalid_endian).expect_err("invalid endian marker must fail");
         assert!(error.to_string().contains("endianness marker"));
 
-        let mut trailing = make_chunk(Endian::Little, 4, 4, 4, 8, Some(b"x"), &[], &[0]);
+        let mut trailing = make_chunk(
+            Layout::new(Endian::Little, 4, 4, 4, 8),
+            Some(b"x"),
+            &[],
+            &[0],
+        );
         trailing.push(0);
         let error = decode(&trailing).expect_err("trailing bytes must fail");
         assert!(error.to_string().contains("trailing bytes"));
@@ -1736,7 +1771,12 @@ mod tests {
 
     #[test]
     fn reports_unknown_opcodes_without_panicking() {
-        let unknown = make_chunk(Endian::Little, 4, 4, 4, 8, Some(b"x"), &[], &[63, 0]);
+        let unknown = make_chunk(
+            Layout::new(Endian::Little, 4, 4, 4, 8),
+            Some(b"x"),
+            &[],
+            &[63, 0],
+        );
         let error = decode(&unknown).expect_err("unknown opcode must return an error");
         assert!(error.to_string().contains("main@ip0"));
         assert!(error.to_string().contains("unknown opcode 0x3f"));
@@ -1744,7 +1784,14 @@ mod tests {
 
     #[test]
     fn decodes_every_opcode_and_formats_instruction_listings() {
-        let child = make_function(Endian::Little, 4, 4, 4, 8, None, &[], &[], &[], &[0]);
+        let child = make_function(
+            Layout::new(Endian::Little, 4, 4, 4, 8),
+            None,
+            &[],
+            &[],
+            &[],
+            &[0],
+        );
         let instructions: Vec<u64> = (1..=48)
             .map(|code| {
                 let opcode = Opcode::try_from(code).expect("known opcode");
@@ -1794,11 +1841,7 @@ mod tests {
             .chain(std::iter::once(0))
             .collect();
         let chunk = make_chunk_with_tables(
-            Endian::Little,
-            4,
-            4,
-            4,
-            8,
+            Layout::new(Endian::Little, 4, 4, 4, 8),
             Some(b"all-opcodes"),
             &[b"string"],
             &[12.5],
@@ -1838,11 +1881,7 @@ mod tests {
     fn decodes_excess_signed_arguments_and_relative_branch_offsets() {
         for endianess in [Endian::Little, Endian::Big] {
             let chunk = make_chunk(
-                endianess,
-                4,
-                4,
-                4,
-                8,
+                Layout::new(endianess, 4, 4, 4, 8),
                 Some(b"operands"),
                 &[],
                 &[
@@ -1867,11 +1906,7 @@ mod tests {
         let set_table = 20u64 | (9u64 << 6) | (17u64 << 10);
         let push_int = 6u64 | (((-5i32 + 511) as u64) << 6);
         let chunk = make_chunk(
-            Endian::Little,
-            2,
-            2,
-            2,
-            4,
+            Layout::new(Endian::Little, 2, 2, 2, 4),
             Some(b"narrow-operands"),
             &[],
             &[set_table, push_int, 0],
@@ -1892,25 +1927,32 @@ mod tests {
     #[test]
     fn rejects_invalid_operand_references_with_instruction_context() {
         let invalid_chunks = [
-            make_chunk(Endian::Little, 4, 4, 4, 8, Some(b"x"), &[], &[7, 0]),
-            make_chunk(Endian::Little, 4, 4, 4, 8, Some(b"x"), &[], &[8, 0]),
             make_chunk(
-                Endian::Little,
-                4,
-                4,
-                4,
-                8,
+                Layout::new(Endian::Little, 4, 4, 4, 8),
+                Some(b"x"),
+                &[],
+                &[7, 0],
+            ),
+            make_chunk(
+                Layout::new(Endian::Little, 4, 4, 4, 8),
+                Some(b"x"),
+                &[],
+                &[8, 0],
+            ),
+            make_chunk(
+                Layout::new(Endian::Little, 4, 4, 4, 8),
                 Some(b"x"),
                 &[],
                 &[11 | (2 << 6), 0],
             ),
-            make_chunk(Endian::Little, 4, 4, 4, 8, Some(b"x"), &[], &[48, 0]),
             make_chunk(
-                Endian::Little,
-                4,
-                4,
-                4,
-                8,
+                Layout::new(Endian::Little, 4, 4, 4, 8),
+                Some(b"x"),
+                &[],
+                &[48, 0],
+            ),
+            make_chunk(
+                Layout::new(Endian::Little, 4, 4, 4, 8),
                 Some(b"x"),
                 &[],
                 &[instruction_s(42, 1), 0],
@@ -1918,7 +1960,7 @@ mod tests {
         ];
 
         for chunk in &invalid_chunks {
-            let error = decode(&chunk).expect_err("invalid operand reference must fail");
+            let error = decode(chunk).expect_err("invalid operand reference must fail");
             assert!(
                 error.to_string().contains("main@ip0"),
                 "error must identify the instruction: {error}"
@@ -1950,11 +1992,7 @@ mod tests {
     #[test]
     fn parses_and_formats_arithmetic_assignments_and_returns() {
         let chunk = make_chunk_with_tables(
-            Endian::Little,
-            4,
-            4,
-            4,
-            8,
+            Layout::new(Endian::Little, 4, 4, 4, 8),
             Some(b"expressions"),
             &[b"answer"],
             &[],
@@ -1981,11 +2019,7 @@ mod tests {
     #[test]
     fn parses_local_declarations_global_calls_and_nil() {
         let local_chunk = make_chunk(
-            Endian::Little,
-            4,
-            4,
-            4,
-            8,
+            Layout::new(Endian::Little, 4, 4, 4, 8),
             Some(b"statements"),
             &[],
             &[
@@ -1997,11 +2031,7 @@ mod tests {
             ],
         );
         let call_and_nil_chunk = make_chunk_with_tables(
-            Endian::Little,
-            4,
-            4,
-            4,
-            8,
+            Layout::new(Endian::Little, 4, 4, 4, 8),
             Some(b"calls"),
             &[b"print", b"empty"],
             &[],
@@ -2076,11 +2106,7 @@ mod tests {
             0,
         ]);
         let chunk = make_chunk_with_tables(
-            Endian::Little,
-            4,
-            4,
-            4,
-            8,
+            Layout::new(Endian::Little, 4, 4, 4, 8),
             Some(b"operators"),
             &strings,
             &[2.5, 3.5],
@@ -2109,11 +2135,7 @@ mod tests {
     #[test]
     fn parses_call_results_and_tail_calls_without_changing_return_base() {
         let result_chunk = make_chunk_with_tables(
-            Endian::Little,
-            4,
-            4,
-            4,
-            8,
+            Layout::new(Endian::Little, 4, 4, 4, 8),
             Some(b"call-result"),
             &[b"fn", b"result"],
             &[],
@@ -2127,11 +2149,7 @@ mod tests {
             ],
         );
         let tail_call_chunk = make_chunk_with_tables(
-            Endian::Little,
-            4,
-            4,
-            4,
-            8,
+            Layout::new(Endian::Little, 4, 4, 4, 8),
             Some(b"tail-call"),
             &[b"fn"],
             &[],
@@ -2144,11 +2162,7 @@ mod tests {
             ],
         );
         let mismatched_tail_call = make_chunk_with_tables(
-            Endian::Little,
-            4,
-            4,
-            4,
-            8,
+            Layout::new(Endian::Little, 4, 4, 4, 8),
             Some(b"tail-call-offset"),
             &[b"fn"],
             &[],
@@ -2177,11 +2191,7 @@ mod tests {
     #[test]
     fn preserves_forward_jump_le_blocks_and_rejects_backward_branches() {
         let forward = make_chunk_with_tables(
-            Endian::Little,
-            4,
-            4,
-            4,
-            8,
+            Layout::new(Endian::Little, 4, 4, 4, 8),
             Some(b"if-block"),
             &[b"answer"],
             &[],
@@ -2201,11 +2211,7 @@ mod tests {
         );
 
         let backward = make_chunk(
-            Endian::Little,
-            4,
-            4,
-            4,
-            8,
+            Layout::new(Endian::Little, 4, 4, 4, 8),
             Some(b"backward-branch"),
             &[],
             &[
@@ -2223,11 +2229,7 @@ mod tests {
     #[test]
     fn reports_operand_stack_underflow_and_overflow_with_instruction_context() {
         let underflow = make_chunk(
-            Endian::Little,
-            4,
-            4,
-            4,
-            8,
+            Layout::new(Endian::Little, 4, 4, 4, 8),
             Some(b"underflow"),
             &[],
             &[23, 0],
@@ -2237,11 +2239,7 @@ mod tests {
         assert!(error.contains("operand stack underflow"), "{error}");
 
         let overflow = make_chunk(
-            Endian::Little,
-            4,
-            4,
-            4,
-            8,
+            Layout::new(Endian::Little, 4, 4, 4, 8),
             Some(b"overflow"),
             &[],
             &[
@@ -2258,11 +2256,21 @@ mod tests {
 
     #[test]
     fn rejects_non_end_terminator_and_non_utf8_strings() {
-        let missing_end = make_chunk(Endian::Little, 4, 4, 4, 8, Some(b"x"), &[], &[6]);
+        let missing_end = make_chunk(
+            Layout::new(Endian::Little, 4, 4, 4, 8),
+            Some(b"x"),
+            &[],
+            &[6],
+        );
         let error = decode(&missing_end).expect_err("OP_END must terminate code");
         assert!(error.to_string().contains("does not end with OP_END"));
 
-        let mut invalid_string = make_chunk(Endian::Little, 4, 4, 4, 8, Some(b"x"), &[], &[0]);
+        let mut invalid_string = make_chunk(
+            Layout::new(Endian::Little, 4, 4, 4, 8),
+            Some(b"x"),
+            &[],
+            &[0],
+        );
         invalid_string[21 + 4] = 0xff;
         let error = decode(&invalid_string).expect_err("invalid UTF-8 string must fail");
         assert!(error.to_string().contains("source is not UTF-8"));
@@ -2270,7 +2278,12 @@ mod tests {
 
     #[test]
     fn reports_number_type_from_header() {
-        let chunk = make_chunk(Endian::Little, 2, 2, 2, 4, Some(b"x"), &[1.25], &[0]);
+        let chunk = make_chunk(
+            Layout::new(Endian::Little, 2, 2, 2, 4),
+            Some(b"x"),
+            &[1.25],
+            &[0],
+        );
         let mut decoder = Decoder::new(&chunk);
         decoder.read_bytemark().expect("marker");
         decoder.read_signature().expect("signature");
@@ -2319,11 +2332,7 @@ mod tests {
     /// [`TABLE_MAX_STACK`] stack slots, enough for large constructors.
     fn make_table_chunk(source: &[u8], strings: &[&[u8]], instructions: &[u64]) -> Vec<u8> {
         let mut chunk = make_chunk_with_tables(
-            Endian::Little,
-            4,
-            4,
-            4,
-            8,
+            Layout::new(Endian::Little, 4, 4, 4, 8),
             Some(source),
             strings,
             &[],

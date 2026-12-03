@@ -18,12 +18,7 @@ use crate::lua40::ast::{IfBlock, Partial, Syntax};
 /// stores its values starting at index `A * LFIELDS_PER_FLUSH + 1`.
 const LFIELDS_PER_FLUSH: u32 = 62;
 
-const ASCII_CHARS: [u8; 26] = [
-    'a' as u8, 'b' as u8, 'c' as u8, 'd' as u8, 'e' as u8, 'f' as u8, 'g' as u8, 'h' as u8,
-    'i' as u8, 'j' as u8, 'k' as u8, 'l' as u8, 'm' as u8, 'n' as u8, 'o' as u8, 'p' as u8,
-    'q' as u8, 'r' as u8, 's' as u8, 't' as u8, 'u' as u8, 'v' as u8, 'w' as u8, 'x' as u8,
-    'y' as u8, 'z' as u8,
-];
+const ASCII_CHARS: [u8; 26] = *b"abcdefghijklmnopqrstuvwxyz";
 
 pub struct Parser<'a> {
     proto: &'a Proto,
@@ -1003,7 +998,7 @@ impl<'a> Parser<'a> {
             let body = Block { nodes: body_nodes };
 
             match self.take_partial(start)? {
-                Partial::IfHead(if_head) => {
+                Partial::If(if_head) => {
                     let IfHead { expr } = *if_head;
                     self.nodes[start.as_usize()].push(Node::Stmt(Stmt::If(IfBlock {
                         head: expr,
@@ -1011,7 +1006,7 @@ impl<'a> Parser<'a> {
                         else_: None,
                     })));
                 }
-                Partial::WhileHead | Partial::ForHead => {
+                Partial::While | Partial::For => {
                     return Error::new_parser("unsupported conditional block header").into()
                 }
             }
@@ -1044,11 +1039,7 @@ impl fmt::Display for Ip {
 impl Namer {
     fn new(char_set: &[u8]) -> Self {
         Self {
-            chars: char_set
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
+            chars: char_set.into(),
             count: 0,
         }
     }

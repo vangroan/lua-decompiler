@@ -79,8 +79,9 @@ impl From<std::fmt::Error> for self::Error {
     }
 }
 
-impl<T> Into<Result<T>> for Error {
-    fn into(self) -> Result<T> {
-        Err(self)
+/// Allow `error.into()` where a failed [`Result`] is expected.
+impl<T> From<Error> for Result<T> {
+    fn from(error: Error) -> Self {
+        Err(error)
     }
 }

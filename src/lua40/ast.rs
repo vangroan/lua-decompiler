@@ -105,9 +105,10 @@ pub enum CondOp {
 /// A partially built statement.
 #[derive(Debug)]
 pub enum Partial {
-    IfHead(Box<IfHead>),
-    WhileHead,
-    ForHead,
+    /// Header of an `if` statement whose body is still being parsed.
+    If(Box<IfHead>),
+    While,
+    For,
 }
 
 /// Header for an `if` conditional statement.
@@ -273,7 +274,7 @@ impl From<Ident> for Node {
 
 impl From<IfHead> for Node {
     fn from(if_head: IfHead) -> Self {
-        Node::Partial(Partial::IfHead(Box::new(if_head)))
+        Node::Partial(Partial::If(Box::new(if_head)))
     }
 }
 
