@@ -37,6 +37,7 @@ pub enum Stmt {
     LocalVar(LocalVar),
     Assign(Box<Assign>),
     Call(Box<Call>),
+    Return(Vec<Expr>),
     Block(Block),
     If(IfBlock),
 }
@@ -110,13 +111,27 @@ pub enum Expr {
     /// Variable access by name.
     Access(Ident),
     Literal(Lit),
+    Unary(Box<UnaryExpr>),
     Binary(Box<BinExpr>),
     Call(Box<Call>),
+}
+
+#[derive(Debug)]
+pub struct UnaryExpr {
+    pub op: UnaryOp,
+    pub rhs: Expr,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum UnaryOp {
+    Minus,
+    Not,
 }
 
 /// Literal value.
 #[derive(Debug)]
 pub enum Lit {
+    Nil,
     Int(i32),
     Num(f64),
     Str(String),
@@ -132,6 +147,11 @@ pub struct BinExpr {
 #[derive(Debug)]
 pub enum BinOp {
     Add,
+    Sub,
+    Mult,
+    Div,
+    Pow,
+    Concat,
 }
 
 #[derive(Debug)]
@@ -205,6 +225,12 @@ impl From<Lit> for Node {
 impl From<BinExpr> for Node {
     fn from(bin_expr: BinExpr) -> Self {
         Node::Expr(Expr::Binary(Box::new(bin_expr)))
+    }
+}
+
+impl From<UnaryExpr> for Node {
+    fn from(unary_expr: UnaryExpr) -> Self {
+        Node::Expr(Expr::Unary(Box::new(unary_expr)))
     }
 }
 

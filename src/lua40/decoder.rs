@@ -437,30 +437,30 @@ struct Header {
 pub struct Proto {
     pub(super) code: Box<[u8]>,
     pub(super) ops: Box<[Op]>,
-    source: String,
+    pub(super) source: String,
     line_defined: i32,
-    num_params: u32,
+    pub(super) num_params: u32,
     is_vararg: bool,
-    max_stack: u32,
-    locals: Box<[Local]>,
+    pub(super) max_stack: u32,
+    pub(super) locals: Box<[Local]>,
     pub(super) constants: Constants,
     lines: Box<[i32]>,
 }
 
 /// Debug information for local variable.
 #[derive(Debug)]
-struct Local {
-    varname: String,
+pub(super) struct Local {
+    pub(super) varname: String,
     /// Point where variable is live.
-    startpc: u32,
+    pub(super) startpc: u32,
     /// Point where variable is dead.
-    endpc: u32,
+    pub(super) endpc: u32,
 }
 
 #[derive(Debug)]
 pub(super) struct Constants {
     pub(super) strings: Box<[String]>,
-    numbers: Box<[f64]>,
+    pub(super) numbers: Box<[f64]>,
     protos: Box<[Proto]>,
 }
 
@@ -1397,6 +1397,19 @@ mod tests {
         Decoder, Endian, NumberType, Op, Opcode, ID_CHUNK, LUA_VERSION, MAX_PROTO_DEPTH,
         TEST_NUMBER,
     };
+    use crate::lua40::{Parser, Scribe};
+
+    fn decompile(chunk: &[u8]) -> std::result::Result<String, String> {
+        let proto = decode(chunk).map_err(|error| error.to_string())?;
+        let syntax = Parser::new(&proto)
+            .parse()
+            .map_err(|error| error.to_string())?;
+        let mut source = String::new();
+        Scribe::new()
+            .fmt_syntax(&mut source, &syntax)
+            .map_err(|error| error.to_string())?;
+        Ok(source)
+    }
 
     fn append_integer(bytes: &mut Vec<u8>, value: u64, width: usize, endianess: Endian) {
         let value_bytes = match endianess {
@@ -1932,6 +1945,315 @@ mod tests {
             .expect_err("out-of-range branch must fail")
             .to_string();
         assert!(jump_error.contains("targets outside the instruction stream"));
+    }
+
+    #[test]
+    fn parses_and_formats_arithmetic_assignments_and_returns() {
+        let chunk = make_chunk_with_tables(
+            Endian::Little,
+            4,
+            4,
+            4,
+            8,
+            Some(b"expressions"),
+            &[b"answer"],
+            &[],
+            &[],
+            &[
+                instruction_s(6, 5),
+                instruction_s(6, 7),
+                23,
+                instruction_u(19, 0),
+                instruction_s(6, 2),
+                instruction_s(6, 3),
+                23,
+                instruction_u(1, 0),
+                0,
+            ],
+        );
+
+        assert_eq!(
+            decompile(&chunk).expect("supported expression sequence"),
+            "answer = (5 + 7)\nreturn (2 + 3)\n"
+        );
+    }
+
+    #[test]
+    fn parses_local_declarations_global_calls_and_nil() {
+        let local_chunk = make_chunk(
+            Endian::Little,
+            4,
+            4,
+            4,
+            8,
+            Some(b"statements"),
+            &[],
+            &[
+                instruction_s(6, 9),
+                instruction_u(18, 0),
+                instruction_u(11, 0),
+                instruction_u(1, 1),
+                0,
+            ],
+        );
+        let call_and_nil_chunk = make_chunk_with_tables(
+            Endian::Little,
+            4,
+            4,
+            4,
+            8,
+            Some(b"calls"),
+            &[b"print", b"empty"],
+            &[],
+            &[],
+            &[
+                instruction_u(12, 0),
+                instruction_s(6, 1),
+                instruction_ab(2, 0, 0),
+                instruction_u(4, 1),
+                instruction_u(19, 1),
+                0,
+            ],
+        );
+
+        assert_eq!(
+            decompile(&local_chunk).expect("supported local sequence"),
+            "local a = 9\nreturn a\n"
+        );
+        assert_eq!(
+            decompile(&call_and_nil_chunk).expect("supported call sequence"),
+            "print(1)\nempty = nil\n"
+        );
+    }
+
+    #[test]
+    fn parses_numeric_string_unary_and_all_binary_operator_expressions() {
+        let strings = [
+            b"sub".as_slice(),
+            b"mult".as_slice(),
+            b"div".as_slice(),
+            b"pow".as_slice(),
+            b"addi".as_slice(),
+            b"minus".as_slice(),
+            b"not_value".as_slice(),
+            b"number".as_slice(),
+            b"negative_number".as_slice(),
+            b"concat".as_slice(),
+            b"text".as_slice(),
+            b"left".as_slice(),
+            b"right".as_slice(),
+            b"quoted\"\\\n".as_slice(),
+        ];
+        let mut instructions = Vec::new();
+        for (opcode, global_id) in [(25, 0), (26, 1), (27, 2), (28, 3)] {
+            instructions.extend([
+                instruction_s(6, 8),
+                instruction_s(6, 2),
+                opcode,
+                instruction_u(19, global_id),
+            ]);
+        }
+        instructions.extend([
+            instruction_s(6, 8),
+            instruction_s(24, 2),
+            instruction_u(19, 4),
+            instruction_s(6, 4),
+            30,
+            instruction_u(19, 5),
+            instruction_u(4, 1),
+            31,
+            instruction_u(19, 6),
+            instruction_u(8, 0),
+            instruction_u(19, 7),
+            instruction_u(9, 1),
+            instruction_u(19, 8),
+            instruction_u(7, 11),
+            instruction_u(7, 12),
+            instruction_u(29, 2),
+            instruction_u(19, 9),
+            instruction_u(7, 13),
+            instruction_u(19, 10),
+            0,
+        ]);
+        let chunk = make_chunk_with_tables(
+            Endian::Little,
+            4,
+            4,
+            4,
+            8,
+            Some(b"operators"),
+            &strings,
+            &[2.5, 3.5],
+            &[],
+            &instructions,
+        );
+
+        assert_eq!(
+            decompile(&chunk).expect("supported literal and operator sequence"),
+            concat!(
+                "sub = (8 - 2)\n",
+                "mult = (8 * 2)\n",
+                "div = (8 / 2)\n",
+                "pow = (8 ^ 2)\n",
+                "addi = (8 + 2)\n",
+                "minus = (-4)\n",
+                "not_value = (not nil)\n",
+                "number = 2.5\n",
+                "negative_number = -3.5\n",
+                "concat = (\"left\" .. \"right\")\n",
+                "text = \"quoted\\\"\\\\\\n\"\n",
+            )
+        );
+    }
+
+    #[test]
+    fn parses_call_results_and_tail_calls_without_changing_return_base() {
+        let result_chunk = make_chunk_with_tables(
+            Endian::Little,
+            4,
+            4,
+            4,
+            8,
+            Some(b"call-result"),
+            &[b"fn", b"result"],
+            &[],
+            &[],
+            &[
+                instruction_u(12, 0),
+                instruction_s(6, 1),
+                instruction_ab(2, 0, 1),
+                instruction_u(19, 1),
+                0,
+            ],
+        );
+        let tail_call_chunk = make_chunk_with_tables(
+            Endian::Little,
+            4,
+            4,
+            4,
+            8,
+            Some(b"tail-call"),
+            &[b"fn"],
+            &[],
+            &[],
+            &[
+                instruction_u(12, 0),
+                instruction_s(6, 1),
+                instruction_ab(3, 0, 0),
+                0,
+            ],
+        );
+        let mismatched_tail_call = make_chunk_with_tables(
+            Endian::Little,
+            4,
+            4,
+            4,
+            8,
+            Some(b"tail-call-offset"),
+            &[b"fn"],
+            &[],
+            &[],
+            &[
+                instruction_u(12, 0),
+                instruction_s(6, 1),
+                instruction_ab(3, 0, 1),
+                0,
+            ],
+        );
+
+        assert_eq!(
+            decompile(&result_chunk).expect("call expression should parse"),
+            "result = fn(1)\n"
+        );
+        assert_eq!(
+            decompile(&tail_call_chunk).expect("tail call should parse"),
+            "return fn(1)\n"
+        );
+        let error = decompile(&mismatched_tail_call)
+            .expect_err("tail call with a different return base is unsupported");
+        assert!(error.contains("return offset 1"), "{error}");
+    }
+
+    #[test]
+    fn preserves_forward_jump_le_blocks_and_rejects_backward_branches() {
+        let forward = make_chunk_with_tables(
+            Endian::Little,
+            4,
+            4,
+            4,
+            8,
+            Some(b"if-block"),
+            &[b"answer"],
+            &[],
+            &[],
+            &[
+                instruction_s(6, 1),
+                instruction_s(6, 2),
+                instruction_s(35, 2),
+                instruction_s(6, 3),
+                instruction_u(19, 0),
+                0,
+            ],
+        );
+        assert_eq!(
+            decompile(&forward).expect("forward comparison block should parse"),
+            "if 1 > 2 then\n    answer = 3\nend\n"
+        );
+
+        let backward = make_chunk(
+            Endian::Little,
+            4,
+            4,
+            4,
+            8,
+            Some(b"backward-branch"),
+            &[],
+            &[
+                instruction_s(6, 1),
+                instruction_s(6, 2),
+                instruction_s(35, -1),
+                0,
+            ],
+        );
+        let error = decompile(&backward).expect_err("backward branches are not structured here");
+        assert!(error.contains("backward conditional branches"), "{error}");
+        assert!(error.contains("ip2"), "{error}");
+    }
+
+    #[test]
+    fn reports_operand_stack_underflow_and_overflow_with_instruction_context() {
+        let underflow = make_chunk(
+            Endian::Little,
+            4,
+            4,
+            4,
+            8,
+            Some(b"underflow"),
+            &[],
+            &[23, 0],
+        );
+        let error = decompile(&underflow).expect_err("binary operator must underflow");
+        assert!(error.contains("\"underflow\"@ip0"), "{error}");
+        assert!(error.contains("operand stack underflow"), "{error}");
+
+        let overflow = make_chunk(
+            Endian::Little,
+            4,
+            4,
+            4,
+            8,
+            Some(b"overflow"),
+            &[],
+            &[
+                instruction_s(6, 1),
+                instruction_s(6, 2),
+                instruction_s(6, 3),
+                0,
+            ],
+        );
+        let error = decompile(&overflow).expect_err("third value exceeds maximum stack");
+        assert!(error.contains("\"overflow\"@ip2"), "{error}");
+        assert!(error.contains("operand stack limit exceeded"), "{error}");
     }
 
     #[test]

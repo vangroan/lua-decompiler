@@ -27,6 +27,17 @@ impl Error {
             kind: ErrorKind::Parser(message.to_string()),
         }
     }
+
+    pub fn with_context(mut self, context: impl ToString) -> Self {
+        let context = context.to_string();
+        match &mut self.kind {
+            ErrorKind::Decoder(message) | ErrorKind::Parser(message) => {
+                *message = format!("{context}: {message}");
+            }
+            ErrorKind::Io(_) | ErrorKind::Fmt(_) => {}
+        }
+        self
+    }
 }
 
 impl fmt::Display for Error {

@@ -3,9 +3,9 @@ use std::fmt::Write as FmtWrite;
 
 use super::ast::{
     Assign, BinExpr, BinOp, Block, Call, CondExpr, CondOp, Expr, Ident, IfBlock, Lit, LocalVar,
-    Node, Stmt, Syntax,
+    Node, Stmt, Syntax, UnaryExpr, UnaryOp,
 };
-use crate::errors::Result;
+use crate::errors::{Error, Result};
 
 pub struct Scribe {
     level: u32,
@@ -51,15 +51,22 @@ impl Scribe {
             Node::Stmt(stmt) => self.fmt_stmt(f, stmt),
             // FIXME: Some expressions are valid statements, like Call. Can we detect this and wrap them in stmt?
             Node::Expr(expr) => self.fmt_expr(f, expr),
-            Node::Partial(_) => panic!("partially built statement"),
+            Node::Partial(_) => {
+                Err(Error::new_parser("cannot format an incomplete syntax node").into())
+            }
         }
     }
 
     fn fmt_stmt(&mut self, f: &mut impl FmtWrite, stmt: &Stmt) -> Result<()> {
         match stmt {
             Stmt::LocalVar(local_var) => self.fmt_local_var(f, local_var),
-            Stmt::Call(call) => self.fmt_call(f, call),
+            Stmt::Call(call) => {
+                self.fmt_call(f, call)?;
+                writeln!(f)?;
+                Ok(())
+            }
             Stmt::Assign(assign) => self.fmt_assign(f, assign),
+            Stmt::Return(values) => self.fmt_return(f, values),
             Stmt::Block(block) => self.fmt_block_stmt(f, block),
             Stmt::If(if_block) => self.fmt_if_block(f, if_block),
         }
@@ -77,6 +84,7 @@ impl Scribe {
         match expr {
             Expr::Access(ident) => self.fmt_access(f, ident),
             Expr::Literal(lit) => self.fmt_lit(f, lit),
+            Expr::Unary(unary_expr) => self.fmt_unary_expr(f, unary_expr),
             Expr::Binary(bin_expr) => self.fmt_binary_expr(f, bin_expr),
             Expr::Call(call) => self.fmt_call(f, &*call),
         }
@@ -89,24 +97,85 @@ impl Scribe {
 
     fn fmt_lit(&self, f: &mut impl FmtWrite, lit: &Lit) -> Result<()> {
         match lit {
+            Lit::Nil => write!(f, "nil")?,
             Lit::Int(value) => write!(f, "{}", value)?,
-            Lit::Num(_) => todo!(),
-            Lit::Str(value) => write!(f, "'{}'", value)?,
+            Lit::Num(value) => {
+                if !value.is_finite() {
+                    return Err(
+                        Error::new_parser("cannot format a non-finite numeric literal").into(),
+                    );
+                }
+                write!(f, "{value:?}")?;
+            }
+            Lit::Str(value) => {
+                write!(f, "\"")?;
+                for character in value.chars() {
+                    match character {
+                        '"' => write!(f, "\\\"")?,
+                        '\\' => write!(f, "\\\\")?,
+                        '\u{0007}' => write!(f, "\\a")?,
+                        '\u{0008}' => write!(f, "\\b")?,
+                        '\u{000c}' => write!(f, "\\f")?,
+                        '\n' => write!(f, "\\n")?,
+                        '\r' => write!(f, "\\r")?,
+                        '\t' => write!(f, "\\t")?,
+                        '\u{000b}' => write!(f, "\\v")?,
+                        character if character.is_control() => {
+                            write!(f, "\\{:03}", u32::from(character))?
+                        }
+                        character => write!(f, "{character}")?,
+                    }
+                }
+                write!(f, "\"")?;
+            }
         }
         Ok(())
     }
 
+    fn fmt_unary_expr(&mut self, f: &mut impl FmtWrite, unary_expr: &UnaryExpr) -> Result<()> {
+        write!(f, "(")?;
+        match unary_expr.op {
+            UnaryOp::Minus => write!(f, "-")?,
+            UnaryOp::Not => write!(f, "not ")?,
+        }
+        self.fmt_expr(f, &unary_expr.rhs)?;
+        write!(f, ")")?;
+        Ok(())
+    }
+
     fn fmt_binary_expr(&mut self, f: &mut impl FmtWrite, bin_expr: &BinExpr) -> Result<()> {
+        write!(f, "(")?;
         self.fmt_expr(f, &bin_expr.lhs)?;
         write!(f, " ")?;
 
         match bin_expr.op {
             BinOp::Add => write!(f, "+")?,
+            BinOp::Sub => write!(f, "-")?,
+            BinOp::Mult => write!(f, "*")?,
+            BinOp::Div => write!(f, "/")?,
+            BinOp::Pow => write!(f, "^")?,
+            BinOp::Concat => write!(f, "..")?,
         }
 
         write!(f, " ")?;
         self.fmt_expr(f, &bin_expr.rhs)?;
+        write!(f, ")")?;
 
+        Ok(())
+    }
+
+    fn fmt_return(&mut self, f: &mut impl FmtWrite, values: &[Expr]) -> Result<()> {
+        write!(f, "return")?;
+        if !values.is_empty() {
+            write!(f, " ")?;
+            for (index, value) in values.iter().enumerate() {
+                if index != 0 {
+                    write!(f, ", ")?;
+                }
+                self.fmt_expr(f, value)?;
+            }
+        }
+        writeln!(f)?;
         Ok(())
     }
 
