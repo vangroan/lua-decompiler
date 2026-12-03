@@ -97,65 +97,322 @@ pub enum Opcode {
     Closure = 48,
 }
 
+const OPCODE_NAMES: [&str; 49] = [
+    "END",
+    "RETURN",
+    "CALL",
+    "TAILCALL",
+    "PUSHNIL",
+    "POP",
+    "PUSHINT",
+    "PUSHSTRING",
+    "PUSHNUM",
+    "PUSHNEGNUM",
+    "PUSHUPVALUE",
+    "GETLOCAL",
+    "GETGLOBAL",
+    "GETTABLE",
+    "GETDOTTED",
+    "GETINDEXED",
+    "PUSHSELF",
+    "CREATETABLE",
+    "SETLOCAL",
+    "SETGLOBAL",
+    "SETTABLE",
+    "SETLIST",
+    "SETMAP",
+    "ADD",
+    "ADDI",
+    "SUB",
+    "MULT",
+    "DIV",
+    "POW",
+    "CONCAT",
+    "MINUS",
+    "NOT",
+    "JMPNE",
+    "JMPEQ",
+    "JMPLT",
+    "JMPLE",
+    "JMPGT",
+    "JMPGE",
+    "JMPT",
+    "JMPF",
+    "JMPONT",
+    "JMPONF",
+    "JMP",
+    "PUSHNILJMP",
+    "FORPREP",
+    "FORLOOP",
+    "LFORPREP",
+    "LFORLOOP",
+    "CLOSURE",
+];
+
+impl fmt::Display for Opcode {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "OP_{}", OPCODE_NAMES[*self as usize])
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) enum Op {
     End,
-    /// Return from the current activation frame.
-    ///
-    /// Argument `U` is the numbeber of result values left on the stack.
     Return {
-        results: u32,
+        stack_offset: u32,
     },
-
-    /// Call Lua or C function.
-    ///
-    /// Argument `A` is the stack offset relative to the callee's stack base.
-    ///
-    /// Argument `B` is the number of result values left on the stack. When it's 255 (unsigned)
-    /// in bytecode it means the function has multiple returns.
     Call {
         stack_offset: u32,
         results: u32,
     },
-
+    TailCall {
+        stack_offset: u32,
+        return_offset: u32,
+    },
+    PushNil {
+        count: u32,
+    },
     Pop {
         n: u32,
     },
-
-    /// Push an integer constant onto the stack.
-    ///
-    /// Argument `S` is the inlined signed integer value.
     PushInt {
         value: i32,
     },
-
-    /// Push a string constant onto the stack.
-    ///
-    /// Argument `U` is the index of the string in the function's string constant table.
     PushString {
         string_id: u32,
     },
-
-    /// Copy the local variable from stack index `U` to the top of the stack.
+    PushNum {
+        number_id: u32,
+    },
+    PushNegNum {
+        number_id: u32,
+    },
+    PushValue {
+        upvalue: u32,
+    },
     GetLocal {
         stack_offset: u32,
     },
-    /// Copy a global variable to the top of the stack.
-    ///
-    /// Argument `U` is the index of the string constant that acts as the key.
     GetGlobal {
         string_id: u32,
     },
-
+    GetTable,
+    GetDotted {
+        string_id: u32,
+    },
+    GetIndexed {
+        stack_offset: u32,
+    },
+    PushSelf {
+        string_id: u32,
+    },
+    CreateTable {
+        array_size: u32,
+    },
     SetLocal {
         stack_offset: u32,
     },
-
-    Add,
-
-    JumpLe {
-        ip: i32,
+    SetGlobal {
+        string_id: u32,
     },
+    SetTable {
+        table_offset: u32,
+        pop_count: u32,
+    },
+    SetList {
+        block_index: u32,
+        count: u32,
+    },
+    SetMap {
+        count: u32,
+    },
+    Add,
+    AddI {
+        value: i32,
+    },
+    Sub,
+    Mult,
+    Div,
+    Pow,
+    Concat {
+        count: u32,
+    },
+    Minus,
+    Not,
+    JumpNe {
+        offset: i32,
+    },
+    JumpEq {
+        offset: i32,
+    },
+    JumpLt {
+        offset: i32,
+    },
+    JumpLe {
+        offset: i32,
+    },
+    JumpGt {
+        offset: i32,
+    },
+    JumpGe {
+        offset: i32,
+    },
+    JumpTrue {
+        offset: i32,
+    },
+    JumpFalse {
+        offset: i32,
+    },
+    JumpOnTrue {
+        offset: i32,
+    },
+    JumpOnFalse {
+        offset: i32,
+    },
+    Jump {
+        offset: i32,
+    },
+    PushNilJump,
+    ForPrep {
+        offset: i32,
+    },
+    ForLoop {
+        offset: i32,
+    },
+    LForPrep {
+        offset: i32,
+    },
+    LForLoop {
+        offset: i32,
+    },
+    Closure {
+        prototype_id: u32,
+        upvalue_count: u32,
+    },
+}
+
+impl Op {
+    fn opcode(&self) -> Opcode {
+        match self {
+            Self::End => Opcode::End,
+            Self::Return { .. } => Opcode::Return,
+            Self::Call { .. } => Opcode::Call,
+            Self::TailCall { .. } => Opcode::TailCall,
+            Self::PushNil { .. } => Opcode::PushNil,
+            Self::Pop { .. } => Opcode::Pop,
+            Self::PushInt { .. } => Opcode::PushInt,
+            Self::PushString { .. } => Opcode::PushString,
+            Self::PushNum { .. } => Opcode::PushNum,
+            Self::PushNegNum { .. } => Opcode::PushNegNum,
+            Self::PushValue { .. } => Opcode::PushValue,
+            Self::GetLocal { .. } => Opcode::GetLocal,
+            Self::GetGlobal { .. } => Opcode::GetGlobal,
+            Self::GetTable => Opcode::GetTable,
+            Self::GetDotted { .. } => Opcode::GetDotted,
+            Self::GetIndexed { .. } => Opcode::GetIndexed,
+            Self::PushSelf { .. } => Opcode::PushSelf,
+            Self::CreateTable { .. } => Opcode::CreateTable,
+            Self::SetLocal { .. } => Opcode::SetLocal,
+            Self::SetGlobal { .. } => Opcode::SetGlobal,
+            Self::SetTable { .. } => Opcode::SetTable,
+            Self::SetList { .. } => Opcode::SetList,
+            Self::SetMap { .. } => Opcode::SetMap,
+            Self::Add => Opcode::Add,
+            Self::AddI { .. } => Opcode::AddI,
+            Self::Sub => Opcode::Sub,
+            Self::Mult => Opcode::Mult,
+            Self::Div => Opcode::Div,
+            Self::Pow => Opcode::Pow,
+            Self::Concat { .. } => Opcode::Concat,
+            Self::Minus => Opcode::Minus,
+            Self::Not => Opcode::Not,
+            Self::JumpNe { .. } => Opcode::JumpNe,
+            Self::JumpEq { .. } => Opcode::JumpEq,
+            Self::JumpLt { .. } => Opcode::JumpLt,
+            Self::JumpLe { .. } => Opcode::JumpLe,
+            Self::JumpGt { .. } => Opcode::JumpGt,
+            Self::JumpGe { .. } => Opcode::JumpGe,
+            Self::JumpTrue { .. } => Opcode::JumpTrue,
+            Self::JumpFalse { .. } => Opcode::JumpFalse,
+            Self::JumpOnTrue { .. } => Opcode::JumpOnTrue,
+            Self::JumpOnFalse { .. } => Opcode::JumpOnFalse,
+            Self::Jump { .. } => Opcode::Jump,
+            Self::PushNilJump => Opcode::PushNilJump,
+            Self::ForPrep { .. } => Opcode::ForPrep,
+            Self::ForLoop { .. } => Opcode::ForLoop,
+            Self::LForPrep { .. } => Opcode::LForPrep,
+            Self::LForLoop { .. } => Opcode::LForLoop,
+            Self::Closure { .. } => Opcode::Closure,
+        }
+    }
+}
+
+impl fmt::Display for Op {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.opcode())?;
+        match self {
+            Self::End
+            | Self::GetTable
+            | Self::Add
+            | Self::Sub
+            | Self::Mult
+            | Self::Div
+            | Self::Pow
+            | Self::Minus
+            | Self::Not
+            | Self::PushNilJump => Ok(()),
+            Self::Return { stack_offset } => write!(f, " U={stack_offset}"),
+            Self::Call {
+                stack_offset,
+                results,
+            } => write!(f, " A={stack_offset} B={results}"),
+            Self::TailCall {
+                stack_offset,
+                return_offset,
+            } => write!(f, " A={stack_offset} B={return_offset}"),
+            Self::PushNil { count } => write!(f, " U={count}"),
+            Self::Pop { n } => write!(f, " U={n}"),
+            Self::PushInt { value } | Self::AddI { value } => write!(f, " S={value}"),
+            Self::PushString { string_id }
+            | Self::GetGlobal { string_id }
+            | Self::GetDotted { string_id }
+            | Self::PushSelf { string_id }
+            | Self::SetGlobal { string_id } => write!(f, " K={string_id}"),
+            Self::PushNum { number_id } | Self::PushNegNum { number_id } => {
+                write!(f, " N={number_id}")
+            }
+            Self::PushValue { upvalue } => write!(f, " U={upvalue}"),
+            Self::GetLocal { stack_offset }
+            | Self::GetIndexed { stack_offset }
+            | Self::SetLocal { stack_offset } => write!(f, " L={stack_offset}"),
+            Self::CreateTable { array_size } => write!(f, " U={array_size}"),
+            Self::SetTable {
+                table_offset,
+                pop_count,
+            } => write!(f, " A={table_offset} B={pop_count}"),
+            Self::SetList { block_index, count } => write!(f, " A={block_index} B={count}"),
+            Self::SetMap { count } | Self::Concat { count } => write!(f, " U={count}"),
+            Self::JumpNe { offset }
+            | Self::JumpEq { offset }
+            | Self::JumpLt { offset }
+            | Self::JumpLe { offset }
+            | Self::JumpGt { offset }
+            | Self::JumpGe { offset }
+            | Self::JumpTrue { offset }
+            | Self::JumpFalse { offset }
+            | Self::JumpOnTrue { offset }
+            | Self::JumpOnFalse { offset }
+            | Self::Jump { offset }
+            | Self::ForPrep { offset }
+            | Self::ForLoop { offset }
+            | Self::LForPrep { offset }
+            | Self::LForLoop { offset } => write!(f, " J={offset}"),
+            Self::Closure {
+                prototype_id,
+                upvalue_count,
+            } => write!(f, " A={prototype_id} B={upvalue_count}"),
+        }
+    }
 }
 
 /// Chunk header.
@@ -175,7 +432,7 @@ struct Header {
     number_type: NumberType,
 }
 
-/// Function prototype.
+/// Function prototype. Its display format is a recursive instruction listing.
 #[derive(Debug)]
 pub struct Proto {
     pub(super) code: Box<[u8]>,
@@ -557,7 +814,7 @@ impl<'a> Decoder<'a> {
         let lines = self.read_lines(path)?;
         let constants = self.read_constants(path, depth)?;
         let code = self.read_code(path)?;
-        let ops = self.decode_ops(&code, path)?;
+        let ops = self.decode_ops(&code, path, &constants, max_stack)?;
 
         Ok(Proto {
             code,
@@ -687,7 +944,13 @@ impl<'a> Decoder<'a> {
     }
 
     /// Decode instructions from a function prototype.
-    fn decode_ops(&self, code: &[u8], path: &str) -> Result<Box<[Op]>> {
+    fn decode_ops(
+        &self,
+        code: &[u8],
+        path: &str,
+        constants: &Constants,
+        max_stack: u32,
+    ) -> Result<Box<[Op]>> {
         let instruction_size = usize::from(self.header.size_instr);
         if code.len() % instruction_size != 0 {
             return Error::new_decoder(format!(
@@ -705,6 +968,7 @@ impl<'a> Decoder<'a> {
         for (index, bytes) in code.chunks_exact(instruction_size).enumerate() {
             let instruction = self.instruction_value(bytes)?;
             let op = self.decode_op(instruction, path, index)?;
+            self.validate_op(&op, constants, max_stack, count, path, index)?;
             ops.push(op);
         }
 
@@ -713,6 +977,138 @@ impl<'a> Decoder<'a> {
         }
 
         Ok(ops.into_boxed_slice())
+    }
+
+    fn validate_op(
+        &self,
+        op: &Op,
+        constants: &Constants,
+        max_stack: u32,
+        instruction_count: usize,
+        path: &str,
+        index: usize,
+    ) -> Result<()> {
+        let invalid_index = |kind: &str, value: u32, length: usize| {
+            Error::new_decoder(format!(
+                "invalid {kind} index {value} at {path}@ip{index}: only {length} entries are available"
+            ))
+        };
+        let check_string = |string_id: u32| {
+            if usize::try_from(string_id).map_or(true, |index| index >= constants.strings.len()) {
+                Err(invalid_index(
+                    "string constant",
+                    string_id,
+                    constants.strings.len(),
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        let check_number = |number_id: u32| {
+            if usize::try_from(number_id).map_or(true, |index| index >= constants.numbers.len()) {
+                Err(invalid_index(
+                    "number constant",
+                    number_id,
+                    constants.numbers.len(),
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        let check_local = |stack_offset: u32| {
+            if stack_offset >= max_stack {
+                Err(Error::new_decoder(format!(
+                    "local stack offset {stack_offset} exceeds maximum stack {max_stack} at {path}@ip{index}"
+                )))
+            } else {
+                Ok(())
+            }
+        };
+
+        match op {
+            Op::PushString { string_id }
+            | Op::GetGlobal { string_id }
+            | Op::GetDotted { string_id }
+            | Op::PushSelf { string_id }
+            | Op::SetGlobal { string_id } => check_string(*string_id)?,
+            Op::PushNum { number_id } | Op::PushNegNum { number_id } => check_number(*number_id)?,
+            Op::GetLocal { stack_offset }
+            | Op::GetIndexed { stack_offset }
+            | Op::SetLocal { stack_offset } => check_local(*stack_offset)?,
+            Op::Closure { prototype_id, .. } => {
+                if usize::try_from(*prototype_id)
+                    .map_or(true, |index| index >= constants.protos.len())
+                {
+                    return Err(
+                        invalid_index("prototype", *prototype_id, constants.protos.len()).into(),
+                    );
+                }
+            }
+            Op::Return { stack_offset } => {
+                if *stack_offset > max_stack {
+                    return Error::new_decoder(format!(
+                        "return stack offset {stack_offset} exceeds maximum stack {max_stack} at {path}@ip{index}"
+                    ))
+                    .into();
+                }
+            }
+            Op::Call { stack_offset, .. } => check_local(*stack_offset)?,
+            Op::TailCall {
+                stack_offset,
+                return_offset,
+            } => {
+                check_local(*stack_offset)?;
+                if *return_offset > max_stack {
+                    return Error::new_decoder(format!(
+                        "tail-call return offset {return_offset} exceeds maximum stack {max_stack} at {path}@ip{index}"
+                    ))
+                    .into();
+                }
+            }
+            Op::JumpNe { offset }
+            | Op::JumpEq { offset }
+            | Op::JumpLt { offset }
+            | Op::JumpLe { offset }
+            | Op::JumpGt { offset }
+            | Op::JumpGe { offset }
+            | Op::JumpTrue { offset }
+            | Op::JumpFalse { offset }
+            | Op::JumpOnTrue { offset }
+            | Op::JumpOnFalse { offset }
+            | Op::Jump { offset }
+            | Op::ForPrep { offset }
+            | Op::ForLoop { offset }
+            | Op::LForPrep { offset }
+            | Op::LForLoop { offset } => {
+                let next = i64::try_from(index)
+                    .map_err(|_| {
+                        Error::new_decoder(format!(
+                            "instruction index at {path}@ip{index} cannot be represented"
+                        ))
+                    })?
+                    .checked_add(1)
+                    .ok_or_else(|| {
+                        Error::new_decoder(format!(
+                            "instruction index overflows at {path}@ip{index}"
+                        ))
+                    })?;
+                let target = next.checked_add(i64::from(*offset)).ok_or_else(|| {
+                    Error::new_decoder(format!("jump target overflows at {path}@ip{index}"))
+                })?;
+                let instruction_count = i64::try_from(instruction_count).map_err(|_| {
+                    Error::new_decoder(format!("{path} instruction count cannot be represented"))
+                })?;
+                if target < 0 || target >= instruction_count {
+                    return Error::new_decoder(format!(
+                        "jump offset {offset} at {path}@ip{index} targets outside the instruction stream"
+                    ))
+                    .into();
+                }
+            }
+            _ => {}
+        }
+
+        Ok(())
     }
 
     fn decode_op(&self, op: u64, path: &str, index: usize) -> Result<Op> {
@@ -727,24 +1123,38 @@ impl<'a> Decoder<'a> {
         })?;
         let arg_u = op >> size_op;
         let arg_s = arg_u as i32 - self.header.max_arg_s();
-        let arg_a = op >> self.header.pos_arg_a();
+        let arg_a = (op >> self.header.pos_arg_a()) & u64::from(self.header.max_arg_a());
         let arg_b = (op >> self.header.pos_arg_b()) & self.header.max_arg_b();
 
         let op = match opcode {
             End => Op::End,
             Return => Op::Return {
-                results: arg_u as u32,
+                stack_offset: arg_u as u32,
             },
-
             Call => Op::Call {
                 stack_offset: arg_a as u32,
                 results: arg_b as u32,
             },
+            TailCall => Op::TailCall {
+                stack_offset: arg_a as u32,
+                return_offset: arg_b as u32,
+            },
+            PushNil => Op::PushNil {
+                count: arg_u as u32,
+            },
             Pop => Op::Pop { n: arg_u as u32 },
-
             PushInt => Op::PushInt { value: arg_s },
             PushString => Op::PushString {
                 string_id: arg_u as u32,
+            },
+            PushNum => Op::PushNum {
+                number_id: arg_u as u32,
+            },
+            PushNegNum => Op::PushNegNum {
+                number_id: arg_u as u32,
+            },
+            PushValue => Op::PushValue {
+                upvalue: arg_u as u32,
             },
             GetLocal => Op::GetLocal {
                 stack_offset: arg_u as u32,
@@ -752,22 +1162,67 @@ impl<'a> Decoder<'a> {
             GetGlobal => Op::GetGlobal {
                 string_id: arg_u as u32,
             },
-
+            GetTable => Op::GetTable,
+            GetDotted => Op::GetDotted {
+                string_id: arg_u as u32,
+            },
+            GetIndexed => Op::GetIndexed {
+                stack_offset: arg_u as u32,
+            },
+            PushSelf => Op::PushSelf {
+                string_id: arg_u as u32,
+            },
+            CreateTable => Op::CreateTable {
+                array_size: arg_u as u32,
+            },
             SetLocal => Op::SetLocal {
                 stack_offset: arg_u as u32,
             },
+            SetGlobal => Op::SetGlobal {
+                string_id: arg_u as u32,
+            },
+            SetTable => Op::SetTable {
+                table_offset: arg_a as u32,
+                pop_count: arg_b as u32,
+            },
+            SetList => Op::SetList {
+                block_index: arg_a as u32,
+                count: arg_b as u32,
+            },
+            SetMap => Op::SetMap {
+                count: arg_u as u32,
+            },
             Add => Op::Add,
-            JumpLe => Op::JumpLe { ip: arg_s },
-            TailCall | PushNil | PushNum | PushNegNum | PushValue | GetTable | GetDotted
-            | GetIndexed | PushSelf | CreateTable | SetGlobal | SetTable | SetList | SetMap
-            | AddI | Sub | Mult | Div | Pow | Concat | Minus | Not | JumpNe | JumpEq | JumpLt
-            | JumpGt | JumpGe | JumpTrue | JumpFalse | JumpOnTrue | JumpOnFalse | Jump
-            | PushNilJump | ForPrep | ForLoop | LForPrep | LForLoop | Closure => {
-                return Error::new_decoder(format!(
-                    "unsupported opcode: {opcode:?} at {path}@ip{index}"
-                ))
-                .into()
-            }
+            AddI => Op::AddI { value: arg_s },
+            Sub => Op::Sub,
+            Mult => Op::Mult,
+            Div => Op::Div,
+            Pow => Op::Pow,
+            Concat => Op::Concat {
+                count: arg_u as u32,
+            },
+            Minus => Op::Minus,
+            Not => Op::Not,
+            JumpNe => Op::JumpNe { offset: arg_s },
+            JumpEq => Op::JumpEq { offset: arg_s },
+            JumpLt => Op::JumpLt { offset: arg_s },
+            JumpLe => Op::JumpLe { offset: arg_s },
+            JumpGt => Op::JumpGt { offset: arg_s },
+            JumpGe => Op::JumpGe { offset: arg_s },
+            JumpTrue => Op::JumpTrue { offset: arg_s },
+            JumpFalse => Op::JumpFalse { offset: arg_s },
+            JumpOnTrue => Op::JumpOnTrue { offset: arg_s },
+            JumpOnFalse => Op::JumpOnFalse { offset: arg_s },
+            Jump => Op::Jump { offset: arg_s },
+            PushNilJump => Op::PushNilJump,
+            ForPrep => Op::ForPrep { offset: arg_s },
+            ForLoop => Op::ForLoop { offset: arg_s },
+            LForPrep => Op::LForPrep { offset: arg_s },
+            LForLoop => Op::LForLoop { offset: arg_s },
+            Closure => Op::Closure {
+                prototype_id: arg_a as u32,
+                upvalue_count: arg_b as u32,
+            },
         };
 
         Ok(op)
@@ -909,18 +1364,38 @@ impl<'a> Decoder<'a> {
 
 struct ProtoDump<'a> {
     proto: &'a Proto,
+    name: &'a str,
 }
 
 impl<'a> fmt::Display for ProtoDump<'a> {
-    fn fmt(&self, _f: &mut Formatter) -> fmt::Result {
-        todo!()
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        writeln!(f, "{} ({:?})", self.name, self.proto.source)?;
+        for (index, op) in self.proto.ops.iter().enumerate() {
+            writeln!(f, "  {index:04} {op}")?;
+        }
+        for (index, proto) in self.proto.constants.protos.iter().enumerate() {
+            let name = format!("{}.kproto[{index}]", self.name);
+            ProtoDump { proto, name: &name }.fmt(f)?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for Proto {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        ProtoDump {
+            proto: self,
+            name: "main",
+        }
+        .fmt(f)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Decoder, Endian, NumberType, Op, ID_CHUNK, LUA_VERSION, MAX_PROTO_DEPTH, TEST_NUMBER,
+        Decoder, Endian, NumberType, Op, Opcode, ID_CHUNK, LUA_VERSION, MAX_PROTO_DEPTH,
+        TEST_NUMBER,
     };
 
     fn append_integer(bytes: &mut Vec<u8>, value: u64, width: usize, endianess: Endian) {
@@ -955,6 +1430,32 @@ mod tests {
         numbers: &[f64],
         instructions: &[u64],
     ) -> Vec<u8> {
+        make_chunk_with_tables(
+            endianess,
+            size_int,
+            size_t,
+            size_instr,
+            size_number,
+            source,
+            &[],
+            numbers,
+            &[],
+            instructions,
+        )
+    }
+
+    fn make_chunk_with_tables(
+        endianess: Endian,
+        size_int: u8,
+        size_t: u8,
+        size_instr: u8,
+        size_number: u8,
+        source: Option<&[u8]>,
+        strings: &[&[u8]],
+        numbers: &[f64],
+        prototypes: &[Vec<u8>],
+        instructions: &[u64],
+    ) -> Vec<u8> {
         let mut bytes = vec![
             ID_CHUNK,
             b'L',
@@ -981,16 +1482,82 @@ mod tests {
             _ => panic!("test number width must be 4 or 8"),
         }
 
-        append_string(&mut bytes, source, usize::from(size_t), endianess);
-        append_integer(&mut bytes, 0, usize::from(size_int), endianess);
-        append_integer(&mut bytes, 0, usize::from(size_int), endianess);
-        bytes.push(0);
-        append_integer(&mut bytes, 2, usize::from(size_int), endianess);
-        append_integer(&mut bytes, 0, usize::from(size_int), endianess); // locals
-        append_integer(&mut bytes, 0, usize::from(size_int), endianess); // lines
-        append_integer(&mut bytes, 0, usize::from(size_int), endianess); // strings
-        append_integer(
+        append_function(
             &mut bytes,
+            endianess,
+            size_int,
+            size_t,
+            size_instr,
+            size_number,
+            source,
+            strings,
+            numbers,
+            prototypes,
+            instructions,
+        );
+        bytes
+    }
+
+    fn make_function(
+        endianess: Endian,
+        size_int: u8,
+        size_t: u8,
+        size_instr: u8,
+        size_number: u8,
+        source: Option<&[u8]>,
+        strings: &[&[u8]],
+        numbers: &[f64],
+        prototypes: &[Vec<u8>],
+        instructions: &[u64],
+    ) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        append_function(
+            &mut bytes,
+            endianess,
+            size_int,
+            size_t,
+            size_instr,
+            size_number,
+            source,
+            strings,
+            numbers,
+            prototypes,
+            instructions,
+        );
+        bytes
+    }
+
+    fn append_function(
+        bytes: &mut Vec<u8>,
+        endianess: Endian,
+        size_int: u8,
+        size_t: u8,
+        size_instr: u8,
+        size_number: u8,
+        source: Option<&[u8]>,
+        strings: &[&[u8]],
+        numbers: &[f64],
+        prototypes: &[Vec<u8>],
+        instructions: &[u64],
+    ) {
+        append_string(bytes, source, usize::from(size_t), endianess);
+        append_integer(bytes, 0, usize::from(size_int), endianess);
+        append_integer(bytes, 0, usize::from(size_int), endianess);
+        bytes.push(0);
+        append_integer(bytes, 2, usize::from(size_int), endianess);
+        append_integer(bytes, 0, usize::from(size_int), endianess);
+        append_integer(bytes, 0, usize::from(size_int), endianess);
+        append_integer(
+            bytes,
+            strings.len() as u64,
+            usize::from(size_int),
+            endianess,
+        );
+        for string in strings {
+            append_string(bytes, Some(string), usize::from(size_t), endianess);
+        }
+        append_integer(
+            bytes,
             numbers.len() as u64,
             usize::from(size_int),
             endianess,
@@ -1004,17 +1571,37 @@ mod tests {
                 _ => panic!("test number width must be 4 or 8"),
             }
         }
-        append_integer(&mut bytes, 0, usize::from(size_int), endianess); // prototypes
         append_integer(
-            &mut bytes,
+            bytes,
+            prototypes.len() as u64,
+            usize::from(size_int),
+            endianess,
+        );
+        for prototype in prototypes {
+            bytes.extend_from_slice(prototype);
+        }
+        append_integer(
+            bytes,
             instructions.len() as u64,
             usize::from(size_int),
             endianess,
         );
         for instruction in instructions {
-            append_integer(&mut bytes, *instruction, usize::from(size_instr), endianess);
+            append_integer(bytes, *instruction, usize::from(size_instr), endianess);
         }
-        bytes
+    }
+
+    fn instruction_u(opcode: u64, value: u32) -> u64 {
+        opcode | (u64::from(value) << 6)
+    }
+
+    fn instruction_s(opcode: u64, value: i32) -> u64 {
+        let max_arg_s = (1 << 25) - 1;
+        opcode | (((value + max_arg_s) as u64) << 6)
+    }
+
+    fn instruction_ab(opcode: u64, a: u32, b: u32) -> u64 {
+        opcode | (u64::from(b) << 6) | (u64::from(a) << 15)
     }
 
     fn decode(bytes: &[u8]) -> crate::errors::Result<super::Proto> {
@@ -1135,16 +1722,216 @@ mod tests {
     }
 
     #[test]
-    fn reports_unsupported_and_unknown_opcodes_without_panicking() {
-        let unsupported = make_chunk(Endian::Little, 4, 4, 4, 8, Some(b"x"), &[], &[4, 0]);
-        let error = decode(&unsupported).expect_err("unsupported opcode must return an error");
-        assert!(error.to_string().contains("main@ip0"));
-        assert!(error.to_string().contains("unsupported opcode: PushNil"));
-
+    fn reports_unknown_opcodes_without_panicking() {
         let unknown = make_chunk(Endian::Little, 4, 4, 4, 8, Some(b"x"), &[], &[63, 0]);
         let error = decode(&unknown).expect_err("unknown opcode must return an error");
         assert!(error.to_string().contains("main@ip0"));
         assert!(error.to_string().contains("unknown opcode 0x3f"));
+    }
+
+    #[test]
+    fn decodes_every_opcode_and_formats_instruction_listings() {
+        let child = make_function(Endian::Little, 4, 4, 4, 8, None, &[], &[], &[], &[0]);
+        let instructions: Vec<u64> = (1..=48)
+            .map(|code| {
+                let opcode = Opcode::try_from(code).expect("known opcode");
+                match opcode {
+                    Opcode::Call => instruction_ab(code, 0, 1),
+                    Opcode::TailCall => instruction_ab(code, 0, 0),
+                    Opcode::SetTable => instruction_ab(code, 0x1234, 0x15),
+                    Opcode::SetList => instruction_ab(code, 2, 1),
+                    Opcode::Closure => instruction_ab(code, 0, 0),
+                    Opcode::PushInt => instruction_s(code, -123),
+                    Opcode::AddI => instruction_s(code, 17),
+                    Opcode::JumpNe
+                    | Opcode::JumpEq
+                    | Opcode::JumpLt
+                    | Opcode::JumpLe
+                    | Opcode::JumpGt
+                    | Opcode::JumpGe
+                    | Opcode::JumpTrue
+                    | Opcode::JumpFalse
+                    | Opcode::JumpOnTrue
+                    | Opcode::JumpOnFalse
+                    | Opcode::Jump
+                    | Opcode::ForPrep
+                    | Opcode::ForLoop
+                    | Opcode::LForPrep
+                    | Opcode::LForLoop => instruction_s(code, 0),
+                    Opcode::Return
+                    | Opcode::PushNil
+                    | Opcode::Pop
+                    | Opcode::PushString
+                    | Opcode::PushNum
+                    | Opcode::PushNegNum
+                    | Opcode::PushValue
+                    | Opcode::GetLocal
+                    | Opcode::GetGlobal
+                    | Opcode::GetDotted
+                    | Opcode::GetIndexed
+                    | Opcode::PushSelf
+                    | Opcode::CreateTable
+                    | Opcode::SetLocal
+                    | Opcode::SetGlobal
+                    | Opcode::SetMap
+                    | Opcode::Concat => instruction_u(code, 0),
+                    _ => code,
+                }
+            })
+            .chain(std::iter::once(0))
+            .collect();
+        let chunk = make_chunk_with_tables(
+            Endian::Little,
+            4,
+            4,
+            4,
+            8,
+            Some(b"all-opcodes"),
+            &[b"string"],
+            &[12.5],
+            &[child],
+            &instructions,
+        );
+
+        let proto = decode(&chunk).expect("all Lua 4.0 opcodes should decode");
+
+        assert_eq!(proto.ops.len(), 49);
+        for (index, op) in proto.ops.iter().take(48).enumerate() {
+            assert_eq!(op.opcode() as u64, index as u64 + 1);
+        }
+        assert!(matches!(
+            proto.ops[1],
+            Op::Call {
+                stack_offset: 0,
+                results: 1
+            }
+        ));
+        assert!(matches!(
+            proto.ops[19],
+            Op::SetTable {
+                table_offset: 0x1234,
+                pop_count: 0x15
+            }
+        ));
+        assert!(matches!(proto.ops[5], Op::PushInt { value: -123 }));
+        assert!(matches!(proto.ops[34], Op::JumpLe { offset: 0 }));
+        let listing = proto.to_string();
+        assert!(listing.contains("0005 OP_PUSHINT S=-123"));
+        assert!(listing.contains("0019 OP_SETTABLE A=4660 B=21"));
+        assert!(listing.contains("main.kproto[0]"));
+    }
+
+    #[test]
+    fn decodes_excess_signed_arguments_and_relative_branch_offsets() {
+        for endianess in [Endian::Little, Endian::Big] {
+            let chunk = make_chunk(
+                endianess,
+                4,
+                4,
+                4,
+                8,
+                Some(b"operands"),
+                &[],
+                &[
+                    instruction_s(6, -123),
+                    instruction_s(24, 321),
+                    instruction_s(35, -2),
+                    0,
+                ],
+            );
+
+            let proto = decode(&chunk).expect("signed operands and branch target should decode");
+
+            assert!(matches!(proto.ops[0], Op::PushInt { value: -123 }));
+            assert!(matches!(proto.ops[1], Op::AddI { value: 321 }));
+            assert!(matches!(proto.ops[2], Op::JumpLe { offset: -2 }));
+            assert!(proto.to_string().contains("0002 OP_JMPLE J=-2"));
+        }
+    }
+
+    #[test]
+    fn decodes_narrow_ab_and_excess_signed_operands() {
+        let set_table = 20u64 | (9u64 << 6) | (17u64 << 10);
+        let push_int = 6u64 | (((-5i32 + 511) as u64) << 6);
+        let chunk = make_chunk(
+            Endian::Little,
+            2,
+            2,
+            2,
+            4,
+            Some(b"narrow-operands"),
+            &[],
+            &[set_table, push_int, 0],
+        );
+
+        let proto = decode(&chunk).expect("16-bit instruction fields should decode");
+
+        assert!(matches!(
+            proto.ops[0],
+            Op::SetTable {
+                table_offset: 17,
+                pop_count: 9
+            }
+        ));
+        assert!(matches!(proto.ops[1], Op::PushInt { value: -5 }));
+    }
+
+    #[test]
+    fn rejects_invalid_operand_references_with_instruction_context() {
+        let invalid_chunks = [
+            make_chunk(Endian::Little, 4, 4, 4, 8, Some(b"x"), &[], &[7, 0]),
+            make_chunk(Endian::Little, 4, 4, 4, 8, Some(b"x"), &[], &[8, 0]),
+            make_chunk(
+                Endian::Little,
+                4,
+                4,
+                4,
+                8,
+                Some(b"x"),
+                &[],
+                &[11 | (2 << 6), 0],
+            ),
+            make_chunk(Endian::Little, 4, 4, 4, 8, Some(b"x"), &[], &[48, 0]),
+            make_chunk(
+                Endian::Little,
+                4,
+                4,
+                4,
+                8,
+                Some(b"x"),
+                &[],
+                &[instruction_s(42, 1), 0],
+            ),
+        ];
+
+        for chunk in &invalid_chunks {
+            let error = decode(&chunk).expect_err("invalid operand reference must fail");
+            assert!(
+                error.to_string().contains("main@ip0"),
+                "error must identify the instruction: {error}"
+            );
+        }
+
+        let string_error = decode(&invalid_chunks[0])
+            .expect_err("missing string constant must fail")
+            .to_string();
+        assert!(string_error.contains("string constant index 0"));
+        let number_error = decode(&invalid_chunks[1])
+            .expect_err("missing number constant must fail")
+            .to_string();
+        assert!(number_error.contains("number constant index 0"));
+        let local_error = decode(&invalid_chunks[2])
+            .expect_err("local stack offset outside max stack must fail")
+            .to_string();
+        assert!(local_error.contains("local stack offset 2"));
+        let proto_error = decode(&invalid_chunks[3])
+            .expect_err("missing prototype must fail")
+            .to_string();
+        assert!(proto_error.contains("prototype index 0"));
+        let jump_error = decode(&invalid_chunks[4])
+            .expect_err("out-of-range branch must fail")
+            .to_string();
+        assert!(jump_error.contains("targets outside the instruction stream"));
     }
 
     #[test]

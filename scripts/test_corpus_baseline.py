@@ -49,7 +49,7 @@ class ChunkScannerTests(unittest.TestCase):
     """Exercise valid scans and malformed input reporting."""
 
     def test_scans_main_and_nested_prototype_opcodes(self) -> None:
-        """Count opcodes recursively and locate the first decoder gap."""
+        """Count opcodes recursively without reporting implemented instructions as gaps."""
         child = encode_function([4, 0])
         main = encode_function([6, 0], nested=(child,))
 
@@ -59,11 +59,17 @@ class ChunkScannerTests(unittest.TestCase):
         self.assertEqual(report.opcodes[0], 2)
         self.assertEqual(report.opcodes[4], 1)
         self.assertEqual(report.opcodes[6], 1)
-        self.assertIsNotNone(report.first_decoder_gap)
-        self.assertEqual(
-            report.first_decoder_gap.describe(),
-            "main.kproto[0]@ip0: OP_PUSHNIL",
-        )
+        self.assertIsNone(report.first_decoder_gap)
+
+    def test_all_lua_40_opcodes_are_implemented(self) -> None:
+        """Recognize every defined Lua 4.0 opcode as decoder-covered."""
+        instructions = list(range(1, 49)) + [0]
+        report = ChunkScanner(
+            encode_chunk(encode_function(instructions))
+        ).scan()
+
+        self.assertEqual(report.instruction_count, 49)
+        self.assertIsNone(report.first_decoder_gap)
 
     def test_rejects_truncated_header(self) -> None:
         """Report a chunk-format error instead of indexing past the input."""

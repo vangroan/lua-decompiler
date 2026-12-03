@@ -26,7 +26,7 @@ OPCODES = (
     "PushString",
     "PushNum",
     "PushNegNum",
-    "PushValue",
+    "PushUpvalue",
     "GetLocal",
     "GetGlobal",
     "GetTable",
@@ -67,8 +67,8 @@ OPCODES = (
     "Closure",
 )
 
-# Opcodes with a concrete Op representation in src/lua40.rs.
-DECODER_IMPLEMENTED = frozenset({0, 1, 2, 5, 6, 7, 11, 12, 18, 23, 35})
+# Every Lua 4.0 opcode has a concrete Op representation in decoder.rs.
+DECODER_IMPLEMENTED = frozenset(range(len(OPCODES)))
 TEST_NUMBER = 3.14159265358979323846e8
 MAX_PROTO_DEPTH = 256
 CLI_TAIL_BYTES = 256 * 1024

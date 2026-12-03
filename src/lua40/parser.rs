@@ -133,7 +133,6 @@ impl<'a> Parser<'a> {
 
             match op {
                 Op::End => break,
-                Op::Return { .. } => { /* todo */ }
                 Op::Call {
                     stack_offset,
                     results,
@@ -145,7 +144,14 @@ impl<'a> Parser<'a> {
                 Op::GetGlobal { string_id } => self.parse_get_global(ip, *string_id)?,
                 Op::SetLocal { stack_offset } => self.parse_set_local(ip, *stack_offset)?,
                 Op::Add => self.parse_binary_op(ip, BinOp::Add)?,
-                Op::JumpLe { ip: dest_ip } => self.parse_jump_le(ip, *dest_ip)?,
+                Op::JumpLe { offset } => self.parse_jump_le(ip, *offset)?,
+                unsupported => {
+                    return Error::new_parser(format!(
+                        "unsupported opcode during parsing: {unsupported:?} at ip{}",
+                        ip.as_usize()
+                    ))
+                    .into()
+                }
             }
 
             println!("stack: {:?}", self.stack);
@@ -293,13 +299,17 @@ impl<'a> Parser<'a> {
 
     fn parse_jump_le(&mut self, ip: Ip, dest_ip: i32) -> Result<()> {
         // Destination address is relative to the instruction following the current one.
-        let end = (ip.0 as i32 + 1)
-            .checked_add(dest_ip)
+        let next = i64::from(ip.0) + 1;
+        let end = next
+            .checked_add(i64::from(dest_ip))
             .ok_or_else(|| Error::new_decoder("jump address overflow"))?;
-        if end < 0 || end >= self.proto.code.len() as i32 {
+        let instruction_count = i64::try_from(self.proto.ops.len())
+            .map_err(|_| Error::new_decoder("instruction count cannot be represented"))?;
+        if end < 0 || end >= instruction_count {
             return Error::new_decoder("jump destination out of bounds").into();
         }
-        self.start_block(ip, Ip(end as u32));
+        let end = u32::try_from(end).map_err(|_| Error::new_decoder("jump address overflow"))?;
+        self.start_block(ip, Ip(end));
 
         // NOTE: Jump relative to the next ip
         // TODO: Generate if conditional statement and block nodes.
