@@ -20,7 +20,6 @@ pub struct Block {
 pub enum Node {
     Stmt(Stmt),
     Expr(Expr),
-    Partial(Partial),
 }
 
 #[derive(Debug)]
@@ -39,7 +38,13 @@ pub enum Stmt {
     Call(Box<Call>),
     Return(Vec<Expr>),
     Block(Block),
-    If(IfBlock),
+    If(Box<IfBlock>),
+    While(Box<WhileLoop>),
+    Repeat(Box<RepeatLoop>),
+    NumericFor(Box<NumericFor>),
+    GenericFor(Box<GenericFor>),
+    /// `break` out of the innermost loop.
+    Break,
 }
 
 /// Local variable declaration.
@@ -74,47 +79,68 @@ pub enum Var {
 }
 
 /// `if` conditional block statement.
+///
+/// An `else` block that holds only another `if` statement is written as
+/// `elseif`.
+///
+/// ```lua
+/// if {cond} then {then} else {else_} end
+/// ```
 #[derive(Debug)]
 pub struct IfBlock {
-    pub head: CondExpr,
+    pub cond: Expr,
     pub then: Block,
     pub else_: Option<Block>,
 }
 
+/// `while` loop. `while 1 do ... end` loops have the literal `1` as their
+/// condition.
+///
+/// ```lua
+/// while {cond} do {body} end
+/// ```
 #[derive(Debug)]
-pub enum CondExpr {
-    Unary { op: (), rhs: Expr },
-    Binary { op: CondOp, lhs: Expr, rhs: Expr },
+pub struct WhileLoop {
+    pub cond: Expr,
+    pub body: Block,
 }
 
-/// Conditional operators.
-#[derive(Debug, Clone, Copy)]
-pub enum CondOp {
-    Ne, // ~=
-    Eq, // ==
-    Lt, // <
-    Le, // <=
-    Gt, // >
-    Ge, // >=
+/// `repeat` loop.
+///
+/// ```lua
+/// repeat {body} until {cond}
+/// ```
+#[derive(Debug)]
+pub struct RepeatLoop {
+    pub body: Block,
+    pub cond: Expr,
 }
 
-// ----------------------------------------------------------------------------
-// Partials
-// ----------------------------------------------------------------------------
-
-/// A partially built statement.
+/// Numeric `for` loop. A missing `step` is the default step `1`.
+///
+/// ```lua
+/// for {var} = {start}, {limit}, {step} do {body} end
+/// ```
 #[derive(Debug)]
-pub enum Partial {
-    /// Header of an `if` statement whose body is still being parsed.
-    If(Box<IfHead>),
-    While,
-    For,
+pub struct NumericFor {
+    pub var: Ident,
+    pub start: Expr,
+    pub limit: Expr,
+    pub step: Option<Expr>,
+    pub body: Block,
 }
 
-/// Header for an `if` conditional statement.
+/// Table traversal `for` loop.
+///
+/// ```lua
+/// for {key}, {value} in {table} do {body} end
+/// ```
 #[derive(Debug)]
-pub struct IfHead {
-    pub expr: CondExpr,
+pub struct GenericFor {
+    pub key: Ident,
+    pub value: Ident,
+    pub table: Expr,
+    pub body: Block,
 }
 
 // ----------------------------------------------------------------------------
@@ -163,7 +189,7 @@ pub struct BinExpr {
     pub rhs: Expr,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
     Add,
     Sub,
@@ -171,6 +197,18 @@ pub enum BinOp {
     Div,
     Pow,
     Concat,
+    /// `~=`
+    Ne,
+    /// `==`
+    Eq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    /// Short-circuit `and`.
+    And,
+    /// Short-circuit `or`.
+    Or,
 }
 
 /// Function call.
@@ -239,13 +277,6 @@ impl Node {
             _ => None,
         }
     }
-
-    pub fn into_partial(self) -> Option<Partial> {
-        match self {
-            Node::Partial(partial) => Some(partial),
-            _ => None,
-        }
-    }
 }
 
 impl Ident {
@@ -269,12 +300,6 @@ impl fmt::Display for Ident {
 impl From<Ident> for Node {
     fn from(ident: Ident) -> Self {
         Node::Expr(Expr::Access(ident))
-    }
-}
-
-impl From<IfHead> for Node {
-    fn from(if_head: IfHead) -> Self {
-        Node::Partial(Partial::If(Box::new(if_head)))
     }
 }
 
@@ -302,20 +327,6 @@ impl From<Call> for Node {
     }
 }
 
-impl Node {
-    /// Checks whether the statement is partially built.
-    #[inline(always)]
-    pub fn is_partial(&self) -> bool {
-        matches!(self, Node::Partial(_))
-    }
-
-    /// Checks whether the statement is completely built.
-    #[inline(always)]
-    pub fn is_complete(&self) -> bool {
-        !self.is_partial()
-    }
-}
-
 impl Field {
     /// Check whether the field belongs to the positional (list) part.
     #[inline(always)]
@@ -324,15 +335,46 @@ impl Field {
     }
 }
 
-impl CondOp {
-    pub fn invert(self) -> Self {
+impl BinOp {
+    /// The comparison that holds exactly when this one does not.
+    ///
+    /// The reference compiler inverts comparison jumps the same way
+    /// (`invertjump` in `lcode.c`), so either form compiles to the same
+    /// bytecode. Returns `None` for operators that are not comparisons.
+    pub fn negated_comparison(self) -> Option<BinOp> {
+        Some(match self {
+            BinOp::Ne => BinOp::Eq,
+            BinOp::Eq => BinOp::Ne,
+            BinOp::Lt => BinOp::Ge,
+            BinOp::Le => BinOp::Gt,
+            BinOp::Gt => BinOp::Le,
+            BinOp::Ge => BinOp::Lt,
+            _ => return None,
+        })
+    }
+}
+
+impl Expr {
+    /// Build the logical negation of the expression, consuming it.
+    ///
+    /// Comparisons are inverted and a `not` is removed rather than doubled.
+    pub fn negate(self) -> Expr {
         match self {
-            CondOp::Ne => todo!(),
-            CondOp::Eq => todo!(),
-            CondOp::Lt => todo!(),
-            CondOp::Le => CondOp::Gt,
-            CondOp::Gt => todo!(),
-            CondOp::Ge => todo!(),
+            Expr::Binary(mut binary) => match binary.op.negated_comparison() {
+                Some(op) => {
+                    binary.op = op;
+                    Expr::Binary(binary)
+                }
+                None => Expr::Unary(Box::new(UnaryExpr {
+                    op: UnaryOp::Not,
+                    rhs: Expr::Binary(binary),
+                })),
+            },
+            Expr::Unary(unary) if matches!(unary.op, UnaryOp::Not) => unary.rhs,
+            expr => Expr::Unary(Box::new(UnaryExpr {
+                op: UnaryOp::Not,
+                rhs: expr,
+            })),
         }
     }
 }

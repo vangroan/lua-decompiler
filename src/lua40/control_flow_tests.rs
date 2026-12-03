@@ -1,0 +1,516 @@
+//! End-to-end tests for control-flow reconstruction.
+//!
+//! Each valid fixture is the main function that the reference Lua 4.0
+//! compiler (`luac -s`) produces for the Lua source quoted in its test, and
+//! each test checks that decompiling it gives that source back. Recompiling
+//! the expected output reproduces the fixture's bytecode. The invalid
+//! fixtures are hand-written variations that no compiler produces.
+
+use super::decoder::tests::{decompile, make_frame_chunk};
+use super::decoder::Opcode;
+
+/// Excess applied to signed `S` arguments (`MAXARG_S` for 32-bit
+/// instructions with a 6-bit opcode).
+const MAX_ARG_S: i64 = (1 << 25) - 1;
+
+/// Instruction with no argument.
+fn op(opcode: Opcode) -> u64 {
+    opcode as u64
+}
+
+/// Instruction with an unsigned `U` argument.
+fn u(opcode: Opcode, value: u32) -> u64 {
+    opcode as u64 | (u64::from(value) << 6)
+}
+
+/// Instruction with a signed `S` argument, such as a jump offset relative to
+/// the next instruction.
+fn s(opcode: Opcode, value: i32) -> u64 {
+    let biased = u64::try_from(i64::from(value) + MAX_ARG_S).expect("argument in range");
+    opcode as u64 | (biased << 6)
+}
+
+/// Instruction with `A` and `B` arguments.
+fn ab(opcode: Opcode, a: u32, b: u32) -> u64 {
+    opcode as u64 | (u64::from(b) << 6) | (u64::from(a) << 15)
+}
+
+fn decompile_frame(max_stack: u32, strings: &[&[u8]], instructions: &[u64]) -> String {
+    decompile(&make_frame_chunk(0, max_stack, strings, instructions))
+        .unwrap_or_else(|error| panic!("fixture should decompile: {error}"))
+}
+
+fn decompile_error(max_stack: u32, strings: &[&[u8]], instructions: &[u64]) -> String {
+    match decompile(&make_frame_chunk(0, max_stack, strings, instructions)) {
+        Ok(source) => panic!("fixture should be rejected, got:\n{source}"),
+        Err(error) => error,
+    }
+}
+
+#[test]
+fn reconstructs_if_elseif_else_chains() {
+    // if a then x = 1 elseif b then x = 2 else x = 3 end
+    //
+    // Each branch but the last ends with a jump past the whole statement;
+    // the false exit of each test is the start of the next clause.
+    let source = decompile_frame(
+        2,
+        &[b"a", b"x", b"b"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 3),
+            s(Opcode::PushInt, 1),
+            u(Opcode::SetGlobal, 1),
+            s(Opcode::Jump, 7),
+            u(Opcode::GetGlobal, 2),
+            s(Opcode::JumpFalse, 3),
+            s(Opcode::PushInt, 2),
+            u(Opcode::SetGlobal, 1),
+            s(Opcode::Jump, 2),
+            s(Opcode::PushInt, 3),
+            u(Opcode::SetGlobal, 1),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "if a then\n",
+            "    x = 1\n",
+            "elseif b then\n",
+            "    x = 2\n",
+            "else\n",
+            "    x = 3\n",
+            "end\n",
+        )
+    );
+}
+
+#[test]
+fn resolves_nested_if_exits_threaded_through_else_jumps() {
+    // if a then if b then x = 1 end else x = 2 end
+    //
+    // The inner `if` ends on the outer escape jump at ip6, so the compiler
+    // threads its false exit (ip3) to the end of the whole statement, ip9.
+    let source = decompile_frame(
+        2,
+        &[b"a", b"b", b"x"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 5),
+            u(Opcode::GetGlobal, 1),
+            s(Opcode::JumpFalse, 5),
+            s(Opcode::PushInt, 1),
+            u(Opcode::SetGlobal, 2),
+            s(Opcode::Jump, 2),
+            s(Opcode::PushInt, 2),
+            u(Opcode::SetGlobal, 2),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "if a then\n",
+            "    if b then\n",
+            "        x = 1\n",
+            "    end\n",
+            "else\n",
+            "    x = 2\n",
+            "end\n",
+        )
+    );
+}
+
+#[test]
+fn reconstructs_short_circuit_and_negated_conditions() {
+    // if a and b or c then x = 1 end
+    // if not a then x = 2 end
+    //
+    // `a` jumps to `c` when false, `b` jumps to the body when true, and `c`
+    // jumps past the body when false. `not a` is a jump on true.
+    let source = decompile_frame(
+        2,
+        &[b"a", b"b", b"c", b"x"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 2),
+            u(Opcode::GetGlobal, 1),
+            s(Opcode::JumpTrue, 2),
+            u(Opcode::GetGlobal, 2),
+            s(Opcode::JumpFalse, 2),
+            s(Opcode::PushInt, 1),
+            u(Opcode::SetGlobal, 3),
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpTrue, 2),
+            s(Opcode::PushInt, 2),
+            u(Opcode::SetGlobal, 3),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "if (a and b) or c then\n",
+            "    x = 1\n",
+            "end\n",
+            "if (not a) then\n",
+            "    x = 2\n",
+            "end\n",
+        )
+    );
+}
+
+#[test]
+fn reconstructs_short_circuit_and_comparison_values() {
+    // x = a and b
+    // y = a or b
+    // z = a < b
+    // w = not a or not b
+    //
+    // `and`/`or` keep their tested value with JMPONF/JMPONT. A comparison
+    // becomes a value through `PUSHNILJMP; PUSHINT 1`. `not a` jumps to the
+    // `1` without a value, so the trailing `not b` is followed by a jump
+    // over a dead `POP 1` and that pair.
+    let source = decompile_frame(
+        2,
+        &[b"x", b"a", b"b", b"y", b"z", b"w"],
+        &[
+            u(Opcode::GetGlobal, 1),
+            s(Opcode::JumpOnFalse, 1),
+            u(Opcode::GetGlobal, 2),
+            u(Opcode::SetGlobal, 0),
+            u(Opcode::GetGlobal, 1),
+            s(Opcode::JumpOnTrue, 1),
+            u(Opcode::GetGlobal, 2),
+            u(Opcode::SetGlobal, 3),
+            u(Opcode::GetGlobal, 1),
+            u(Opcode::GetGlobal, 2),
+            s(Opcode::JumpLt, 1),
+            op(Opcode::PushNilJump),
+            s(Opcode::PushInt, 1),
+            u(Opcode::SetGlobal, 4),
+            u(Opcode::GetGlobal, 1),
+            s(Opcode::JumpFalse, 5),
+            u(Opcode::GetGlobal, 2),
+            op(Opcode::Not),
+            s(Opcode::Jump, 3),
+            u(Opcode::Pop, 1),
+            op(Opcode::PushNilJump),
+            s(Opcode::PushInt, 1),
+            u(Opcode::SetGlobal, 5),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "x = (a and b)\n",
+            "y = (a or b)\n",
+            "z = (a < b)\n",
+            "w = ((not a) or (not b))\n",
+        )
+    );
+}
+
+#[test]
+fn reconstructs_while_loops_with_conditions_and_backward_exits() {
+    // while a < 10 do a = a + 1 end
+    // while a do if b then x = 1 end end
+    //
+    // The inner `if` ends on the loop's backward jump, so its false exit is
+    // threaded back to the loop head: a backward conditional jump (ip9).
+    let source = decompile_frame(
+        2,
+        &[b"a", b"b", b"x"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::PushInt, 10),
+            s(Opcode::JumpGe, 4),
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::AddI, 1),
+            u(Opcode::SetGlobal, 0),
+            s(Opcode::Jump, -7),
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 5),
+            u(Opcode::GetGlobal, 1),
+            s(Opcode::JumpFalse, -4),
+            s(Opcode::PushInt, 1),
+            u(Opcode::SetGlobal, 2),
+            s(Opcode::Jump, -7),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "while a < 10 do\n",
+            "    a = (a + 1)\n",
+            "end\n",
+            "while a do\n",
+            "    if b then\n",
+            "        x = 1\n",
+            "    end\n",
+            "end\n",
+        )
+    );
+}
+
+#[test]
+fn reconstructs_infinite_loops_and_breaks() {
+    // while 1 do if a then break end a = a + 1 end
+    //
+    // The compiler drops the test of the constant condition, leaving only
+    // the backward jump. `break` jumps to the instruction after it.
+    let source = decompile_frame(
+        2,
+        &[b"a"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 1),
+            s(Opcode::Jump, 4),
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::AddI, 1),
+            u(Opcode::SetGlobal, 0),
+            s(Opcode::Jump, -7),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "while 1 do\n",
+            "    if a then\n",
+            "        break\n",
+            "    end\n",
+            "    a = (a + 1)\n",
+            "end\n",
+        )
+    );
+}
+
+#[test]
+fn keeps_block_locals_across_break_stack_adjustments() {
+    // while a do local t = b if t then break end end
+    //
+    // `break` pops the loop body's local (ip5) before jumping, and pushes a
+    // dead `nil` (ip7) to restore the compiler's stack count.
+    let source = decompile_frame(
+        2,
+        &[b"a", b"b"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 8),
+            u(Opcode::GetGlobal, 1),
+            u(Opcode::GetLocal, 0),
+            s(Opcode::JumpFalse, 3),
+            u(Opcode::Pop, 1),
+            s(Opcode::Jump, 3),
+            u(Opcode::PushNil, 1),
+            u(Opcode::Pop, 1),
+            s(Opcode::Jump, -10),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "while a do\n",
+            "    local a = b\n",
+            "    if a then\n",
+            "        break\n",
+            "    end\n",
+            "end\n",
+        )
+    );
+}
+
+#[test]
+fn reconstructs_repeat_until_loops() {
+    // repeat a = a + 1 until a > 10
+    //
+    // The condition jumps back to the loop head when it is false.
+    let source = decompile_frame(
+        2,
+        &[b"a"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::AddI, 1),
+            u(Opcode::SetGlobal, 0),
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::PushInt, 10),
+            s(Opcode::JumpLe, -6),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(source, "repeat\n    a = (a + 1)\nuntil a > 10\n");
+}
+
+#[test]
+fn reconstructs_numeric_and_table_for_loops() {
+    // for i = 1, 10 do f(i) end
+    // for i = 10, 1, -1 do f(i) end
+    // for k, v in t do f(k, v) end
+    //
+    // The default step `1` is pushed explicitly. Each prepare instruction
+    // jumps past its loop instruction, which jumps back to the body.
+    let source = decompile_frame(
+        6,
+        &[b"f", b"t"],
+        &[
+            s(Opcode::PushInt, 1),
+            s(Opcode::PushInt, 10),
+            s(Opcode::PushInt, 1),
+            s(Opcode::ForPrep, 4),
+            u(Opcode::GetGlobal, 0),
+            u(Opcode::GetLocal, 0),
+            ab(Opcode::Call, 3, 0),
+            s(Opcode::ForLoop, -4),
+            s(Opcode::PushInt, 10),
+            s(Opcode::PushInt, 1),
+            s(Opcode::PushInt, -1),
+            s(Opcode::ForPrep, 4),
+            u(Opcode::GetGlobal, 0),
+            u(Opcode::GetLocal, 0),
+            ab(Opcode::Call, 3, 0),
+            s(Opcode::ForLoop, -4),
+            u(Opcode::GetGlobal, 1),
+            s(Opcode::LForPrep, 5),
+            u(Opcode::GetGlobal, 0),
+            u(Opcode::GetLocal, 1),
+            u(Opcode::GetLocal, 2),
+            ab(Opcode::Call, 3, 0),
+            s(Opcode::LForLoop, -5),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "for a = 1, 10 do\n",
+            "    f(a)\n",
+            "end\n",
+            "for b = 10, 1, -1 do\n",
+            "    f(b)\n",
+            "end\n",
+            "for c, d in t do\n",
+            "    f(c, d)\n",
+            "end\n",
+        )
+    );
+}
+
+#[test]
+fn declares_pending_locals_before_a_branch() {
+    // local x = f()
+    // if x then g() end
+    let source = decompile_frame(
+        2,
+        &[b"f", b"g"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            ab(Opcode::Call, 0, 1),
+            u(Opcode::GetLocal, 0),
+            s(Opcode::JumpFalse, 2),
+            u(Opcode::GetGlobal, 1),
+            ab(Opcode::Call, 1, 0),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(source, "local a = f()\nif a then\n    g()\nend\n");
+}
+
+#[test]
+fn rejects_branches_that_leave_values_on_the_stack() {
+    // if a then <push 1> end: the branch leaves a value that nothing
+    // consumes, so the stack at the join differs between the two paths.
+    let error = decompile_error(
+        2,
+        &[b"a"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 1),
+            s(Opcode::PushInt, 1),
+            op(Opcode::End),
+        ],
+    );
+    assert!(error.contains("block ending at ip3 leaves"), "{error}");
+}
+
+#[test]
+fn rejects_jumps_outside_structured_statements() {
+    // A jump at statement level outside any loop is not a `break`.
+    let error = decompile_error(2, &[], &[s(Opcode::Jump, 0), op(Opcode::End)]);
+    assert!(error.contains("@ip0"), "{error}");
+    assert!(
+        error.contains("does not belong to a structured statement"),
+        "{error}"
+    );
+
+    // The inner test exits to ip7, past the outer `if` body that ends at
+    // ip6 with no jump that could have been threaded there.
+    let error = decompile_error(
+        2,
+        &[b"a", b"b", b"x"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 4),
+            u(Opcode::GetGlobal, 1),
+            s(Opcode::JumpFalse, 3),
+            s(Opcode::PushInt, 1),
+            u(Opcode::SetGlobal, 2),
+            s(Opcode::PushInt, 2),
+            u(Opcode::SetGlobal, 2),
+            op(Opcode::End),
+        ],
+    );
+    assert!(error.contains("@ip3"), "{error}");
+    assert!(
+        error.contains("conditional branch to ip7 leaves the enclosing block ending at ip6"),
+        "{error}"
+    );
+}
+
+#[test]
+fn rejects_for_loops_without_a_matching_loop_instruction() {
+    // FORPREP jumps to ip5, but ip4 is not a FORLOOP back to ip4.
+    let error = decompile_error(
+        4,
+        &[],
+        &[
+            s(Opcode::PushInt, 1),
+            s(Opcode::PushInt, 2),
+            s(Opcode::PushInt, 1),
+            s(Opcode::ForPrep, 1),
+            u(Opcode::Pop, 3),
+            op(Opcode::End),
+        ],
+    );
+    assert!(error.contains("@ip3"), "{error}");
+    assert!(
+        error.contains("does not follow a matching loop instruction"),
+        "{error}"
+    );
+}
+
+#[test]
+fn rejects_value_conditions_used_as_statements() {
+    // JMPONF keeps its value only in an expression, but the code between
+    // the jump and its target is a statement rather than the value's
+    // second operand.
+    let error = decompile_error(
+        2,
+        &[b"a", b"b"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpOnFalse, 1),
+            u(Opcode::SetGlobal, 1),
+            op(Opcode::End),
+        ],
+    );
+    assert!(error.contains("@ip1"), "{error}");
+    assert!(
+        error.contains("do not form a structured condition"),
+        "{error}"
+    );
+}

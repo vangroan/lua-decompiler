@@ -5,6 +5,8 @@ pub type Result<T> = std::result::Result<T, self::Error>;
 #[derive(Debug)]
 pub struct Error {
     kind: ErrorKind,
+    /// Whether [`Error::at`] has recorded where the error occurred.
+    located: bool,
 }
 
 #[derive(Debug)]
@@ -19,12 +21,14 @@ impl Error {
     pub fn new_decoder(message: impl ToString) -> Self {
         Error {
             kind: ErrorKind::Decoder(message.to_string()),
+            located: false,
         }
     }
 
     pub fn new_parser(message: impl ToString) -> Self {
         Error {
             kind: ErrorKind::Parser(message.to_string()),
+            located: false,
         }
     }
 
@@ -37,6 +41,20 @@ impl Error {
             ErrorKind::Io(_) | ErrorKind::Fmt(_) => {}
         }
         self
+    }
+
+    /// Prefix the message with the location where the error occurred,
+    /// unless an inner location was already recorded.
+    ///
+    /// Nested reconstruction steps can then each locate their errors without
+    /// an error from deep inside being prefixed by every enclosing step.
+    pub fn at(self, location: impl ToString) -> Self {
+        if self.located {
+            return self;
+        }
+        let mut error = self.with_context(location);
+        error.located = true;
+        error
     }
 }
 
@@ -67,6 +85,7 @@ impl From<std::io::Error> for self::Error {
     fn from(err: std::io::Error) -> Self {
         Error {
             kind: ErrorKind::Io(err),
+            located: false,
         }
     }
 }
@@ -75,6 +94,7 @@ impl From<std::fmt::Error> for self::Error {
     fn from(err: std::fmt::Error) -> Self {
         Error {
             kind: ErrorKind::Fmt(err),
+            located: false,
         }
     }
 }

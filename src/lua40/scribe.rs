@@ -2,8 +2,9 @@
 use std::fmt::Write as FmtWrite;
 
 use super::ast::{
-    Assign, BinExpr, BinOp, Block, Call, CondExpr, CondOp, Expr, Field, Ident, IfBlock, Index, Lit,
-    LocalVar, Node, Stmt, Syntax, TableCons, UnaryExpr, UnaryOp, Var,
+    Assign, BinExpr, BinOp, Block, Call, Expr, Field, GenericFor, Ident, IfBlock, Index, Lit,
+    LocalVar, Node, NumericFor, RepeatLoop, Stmt, Syntax, TableCons, UnaryExpr, UnaryOp, Var,
+    WhileLoop,
 };
 use crate::errors::{Error, Result};
 
@@ -64,9 +65,9 @@ impl Scribe {
         F: FnOnce(&mut Self) -> Result<()>,
     {
         self.level += 1;
-        func(self)?;
+        let result = func(self);
         self.level -= 1;
-        Ok(())
+        result
     }
 
     fn fmt_indent(&mut self, f: &mut impl FmtWrite) -> Result<()> {
@@ -90,7 +91,6 @@ impl Scribe {
             Node::Stmt(stmt) => self.fmt_stmt(f, stmt),
             // FIXME: Some expressions are valid statements, like Call. Can we detect this and wrap them in stmt?
             Node::Expr(expr) => self.fmt_expr(f, expr),
-            Node::Partial(_) => Err(Error::new_parser("cannot format an incomplete syntax node")),
         }
     }
 
@@ -106,6 +106,14 @@ impl Scribe {
             Stmt::Return(values) => self.fmt_return(f, values),
             Stmt::Block(block) => self.fmt_block_stmt(f, block),
             Stmt::If(if_block) => self.fmt_if_block(f, if_block),
+            Stmt::While(while_loop) => self.fmt_while(f, while_loop),
+            Stmt::Repeat(repeat_loop) => self.fmt_repeat(f, repeat_loop),
+            Stmt::NumericFor(numeric_for) => self.fmt_numeric_for(f, numeric_for),
+            Stmt::GenericFor(generic_for) => self.fmt_generic_for(f, generic_for),
+            Stmt::Break => {
+                writeln!(f, "break")?;
+                Ok(())
+            }
         }
     }
 
@@ -251,23 +259,44 @@ impl Scribe {
 
     fn fmt_binary_expr(&mut self, f: &mut impl FmtWrite, bin_expr: &BinExpr) -> Result<()> {
         write!(f, "(")?;
-        self.fmt_expr(f, &bin_expr.lhs)?;
-        write!(f, " ")?;
-
-        match bin_expr.op {
-            BinOp::Add => write!(f, "+")?,
-            BinOp::Sub => write!(f, "-")?,
-            BinOp::Mult => write!(f, "*")?,
-            BinOp::Div => write!(f, "/")?,
-            BinOp::Pow => write!(f, "^")?,
-            BinOp::Concat => write!(f, "..")?,
-        }
-
-        write!(f, " ")?;
-        self.fmt_expr(f, &bin_expr.rhs)?;
+        self.fmt_binary_operands(f, bin_expr)?;
         write!(f, ")")?;
-
         Ok(())
+    }
+
+    /// Format a binary expression without its enclosing parentheses.
+    fn fmt_binary_operands(&mut self, f: &mut impl FmtWrite, bin_expr: &BinExpr) -> Result<()> {
+        self.fmt_expr(f, &bin_expr.lhs)?;
+        let op = match bin_expr.op {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mult => "*",
+            BinOp::Div => "/",
+            BinOp::Pow => "^",
+            BinOp::Concat => "..",
+            BinOp::Ne => "~=",
+            BinOp::Eq => "==",
+            BinOp::Lt => "<",
+            BinOp::Le => "<=",
+            BinOp::Gt => ">",
+            BinOp::Ge => ">=",
+            BinOp::And => "and",
+            BinOp::Or => "or",
+        };
+        write!(f, " {op} ")?;
+        self.fmt_expr(f, &bin_expr.rhs)?;
+        Ok(())
+    }
+
+    /// Format the condition of a control statement.
+    ///
+    /// The condition is delimited by keywords, so its outermost binary
+    /// expression needs no parentheses.
+    fn fmt_condition(&mut self, f: &mut impl FmtWrite, expr: &Expr) -> Result<()> {
+        match expr {
+            Expr::Binary(bin_expr) => self.fmt_binary_operands(f, bin_expr),
+            expr => self.fmt_expr(f, expr),
+        }
     }
 
     fn fmt_return(&mut self, f: &mut impl FmtWrite, values: &[Expr]) -> Result<()> {
@@ -323,48 +352,78 @@ impl Scribe {
     fn fmt_block_stmt(&mut self, f: &mut impl FmtWrite, block: &Block) -> Result<()> {
         writeln!(f, "do")?;
         self.with_indent(|scribe| scribe.fmt_block(f, block))?;
-        writeln!(f, "end")?;
-        Ok(())
+        self.fmt_end(f)
     }
 
+    /// Format an `if` statement, writing an `else` block that holds only
+    /// another `if` as an `elseif` clause.
     fn fmt_if_block(&mut self, f: &mut impl FmtWrite, if_block: &IfBlock) -> Result<()> {
-        //  head
         write!(f, "if ")?;
-        self.fmt_cond_expr(f, &if_block.head)?;
-        writeln!(f, " then")?;
-
-        // body
-        self.with_indent(|scribe| scribe.fmt_block(f, &if_block.then))?;
-        if let Some(else_) = &if_block.else_ {
+        let mut clause = if_block;
+        loop {
+            self.fmt_condition(f, &clause.cond)?;
+            writeln!(f, " then")?;
+            self.with_indent(|scribe| scribe.fmt_block(f, &clause.then))?;
+            let Some(else_) = &clause.else_ else {
+                break;
+            };
+            self.fmt_indent(f)?;
+            if let [Node::Stmt(Stmt::If(elseif))] = else_.nodes.as_slice() {
+                write!(f, "elseif ")?;
+                clause = elseif;
+                continue;
+            }
             writeln!(f, "else")?;
             self.with_indent(|scribe| scribe.fmt_block(f, else_))?;
+            break;
         }
+        self.fmt_end(f)
+    }
 
-        writeln!(f, "end")?;
+    fn fmt_while(&mut self, f: &mut impl FmtWrite, while_loop: &WhileLoop) -> Result<()> {
+        write!(f, "while ")?;
+        self.fmt_condition(f, &while_loop.cond)?;
+        writeln!(f, " do")?;
+        self.with_indent(|scribe| scribe.fmt_block(f, &while_loop.body))?;
+        self.fmt_end(f)
+    }
+
+    fn fmt_repeat(&mut self, f: &mut impl FmtWrite, repeat_loop: &RepeatLoop) -> Result<()> {
+        writeln!(f, "repeat")?;
+        self.with_indent(|scribe| scribe.fmt_block(f, &repeat_loop.body))?;
+        self.fmt_indent(f)?;
+        write!(f, "until ")?;
+        self.fmt_condition(f, &repeat_loop.cond)?;
+        writeln!(f)?;
         Ok(())
     }
 
-    fn fmt_cond_expr(&mut self, f: &mut impl FmtWrite, expr: &CondExpr) -> Result<()> {
-        match expr {
-            CondExpr::Unary { .. } => todo!("unary expression"),
-            CondExpr::Binary { op, lhs, rhs } => {
-                self.fmt_expr(f, lhs)?;
-                write!(f, " ")?;
-
-                match op {
-                    CondOp::Ne => write!(f, "~=")?,
-                    CondOp::Eq => write!(f, "==")?,
-                    CondOp::Lt => write!(f, "<")?,
-                    CondOp::Le => write!(f, "<=")?,
-                    CondOp::Gt => write!(f, ">")?,
-                    CondOp::Ge => write!(f, ">=")?,
-                }
-
-                write!(f, " ")?;
-                self.fmt_expr(f, rhs)?;
-            }
+    fn fmt_numeric_for(&mut self, f: &mut impl FmtWrite, numeric_for: &NumericFor) -> Result<()> {
+        write!(f, "for {} = ", numeric_for.var)?;
+        self.fmt_expr(f, &numeric_for.start)?;
+        write!(f, ", ")?;
+        self.fmt_expr(f, &numeric_for.limit)?;
+        if let Some(step) = &numeric_for.step {
+            write!(f, ", ")?;
+            self.fmt_expr(f, step)?;
         }
+        writeln!(f, " do")?;
+        self.with_indent(|scribe| scribe.fmt_block(f, &numeric_for.body))?;
+        self.fmt_end(f)
+    }
 
+    fn fmt_generic_for(&mut self, f: &mut impl FmtWrite, generic_for: &GenericFor) -> Result<()> {
+        write!(f, "for {}, {} in ", generic_for.key, generic_for.value)?;
+        self.fmt_expr(f, &generic_for.table)?;
+        writeln!(f, " do")?;
+        self.with_indent(|scribe| scribe.fmt_block(f, &generic_for.body))?;
+        self.fmt_end(f)
+    }
+
+    /// Write the `end` that closes a block statement at the current level.
+    fn fmt_end(&mut self, f: &mut impl FmtWrite) -> Result<()> {
+        self.fmt_indent(f)?;
+        writeln!(f, "end")?;
         Ok(())
     }
 }

@@ -16,10 +16,18 @@
 //!    so values pushed onto the stack become expressions and the instructions
 //!    that consume them become statements. Locals are named from debug
 //!    information when the chunk has it, and given generated names otherwise.
+//!    Control flow is rebuilt from jump targets: `cfg` resolves and checks
+//!    them, and `branch` identifies the conditions, short-circuit
+//!    expressions and their exits, which the parser turns into `if`,
+//!    `while`, `repeat` and `for` statements.
 //! 3. [`Scribe`] formats the syntax tree as Lua 4.0 source text. It refuses
 //!    to write a tree that has no valid Lua 4.0 form.
 
 mod ast;
+mod branch;
+mod cfg;
+#[cfg(test)]
+mod control_flow_tests;
 mod decoder;
 mod parser;
 mod scribe;

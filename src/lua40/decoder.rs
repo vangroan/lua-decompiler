@@ -1397,14 +1397,14 @@ impl fmt::Display for Proto {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{
         Decoder, Endian, NumberType, Op, Opcode, ID_CHUNK, LUA_VERSION, MAX_PROTO_DEPTH,
         TEST_NUMBER,
     };
     use crate::lua40::{Parser, Scribe};
 
-    fn decompile(chunk: &[u8]) -> std::result::Result<String, String> {
+    pub(in crate::lua40) fn decompile(chunk: &[u8]) -> std::result::Result<String, String> {
         let proto = decode(chunk).map_err(|error| error.to_string())?;
         let syntax = Parser::new(&proto)
             .parse()
@@ -1497,6 +1497,22 @@ mod tests {
         prototypes: &[Vec<u8>],
         instructions: &[u64],
     ) -> Vec<u8> {
+        let mut bytes = chunk_header(layout);
+
+        append_function(
+            &mut bytes,
+            layout,
+            source,
+            strings,
+            numbers,
+            prototypes,
+            instructions,
+        );
+        bytes
+    }
+
+    /// Header of a fixture chunk with the given layout.
+    fn chunk_header(layout: Layout) -> Vec<u8> {
         let mut bytes = vec![
             ID_CHUNK,
             b'L',
@@ -1516,16 +1532,6 @@ mod tests {
             layout.size_number,
         ];
         layout.append_number(&mut bytes, TEST_NUMBER);
-
-        append_function(
-            &mut bytes,
-            layout,
-            source,
-            strings,
-            numbers,
-            prototypes,
-            instructions,
-        );
         bytes
     }
 
@@ -1550,6 +1556,30 @@ mod tests {
         bytes
     }
 
+    /// Build a little-endian chunk whose main function has `num_params`
+    /// parameters and a stack of `max_stack` slots, for parser fixtures that
+    /// need more than the default frame of two slots.
+    pub(in crate::lua40) fn make_frame_chunk(
+        num_params: u32,
+        max_stack: u32,
+        strings: &[&[u8]],
+        instructions: &[u64],
+    ) -> Vec<u8> {
+        let layout = Layout::new(Endian::Little, 4, 4, 4, 8);
+        let mut bytes = chunk_header(layout);
+        append_function_with_frame(
+            &mut bytes,
+            layout,
+            Some(b"fixture"),
+            strings,
+            &[],
+            &[],
+            instructions,
+            (num_params, max_stack),
+        );
+        bytes
+    }
+
     fn append_function(
         bytes: &mut Vec<u8>,
         layout: Layout,
@@ -1559,12 +1589,36 @@ mod tests {
         prototypes: &[Vec<u8>],
         instructions: &[u64],
     ) {
+        append_function_with_frame(
+            bytes,
+            layout,
+            source,
+            strings,
+            numbers,
+            prototypes,
+            instructions,
+            (0, 2),
+        );
+    }
+
+    /// Append a function whose frame is `(num_params, max_stack)`.
+    #[allow(clippy::too_many_arguments)]
+    fn append_function_with_frame(
+        bytes: &mut Vec<u8>,
+        layout: Layout,
+        source: Option<&[u8]>,
+        strings: &[&[u8]],
+        numbers: &[f64],
+        prototypes: &[Vec<u8>],
+        instructions: &[u64],
+        (num_params, max_stack): (u32, u32),
+    ) {
         let size_t = usize::from(layout.size_t);
         append_string(bytes, source, size_t, layout.endianess);
         layout.append_int(bytes, 0);
-        layout.append_int(bytes, 0);
+        layout.append_int(bytes, u64::from(num_params));
         bytes.push(0);
-        layout.append_int(bytes, 2);
+        layout.append_int(bytes, u64::from(max_stack));
         layout.append_int(bytes, 0);
         layout.append_int(bytes, 0);
         layout.append_int(bytes, strings.len() as u64);
@@ -2221,8 +2275,11 @@ mod tests {
                 0,
             ],
         );
-        let error = decompile(&backward).expect_err("backward branches are not structured here");
-        assert!(error.contains("backward conditional branches"), "{error}");
+        let error = decompile(&backward).expect_err("a branch to itself closes no loop");
+        assert!(
+            error.contains("backward conditional branch to ip2"),
+            "{error}"
+        );
         assert!(error.contains("ip2"), "{error}");
     }
 

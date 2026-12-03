@@ -1,15 +1,30 @@
 //! Bytecode parser.
 //!
 //! Analyzes bytecode instructions to generate an abstract syntax tree.
-use std::fmt::{self, Formatter};
+//!
+//! The parser simulates the virtual machine's operand stack: instructions
+//! that push values build expressions, and instructions that consume them
+//! build statements. Control flow is reconstructed recursively over
+//! instruction ranges. A block is parsed from its first instruction up to
+//! its exclusive end; a conditional jump starts a cluster that
+//! [`super::branch`] identifies as an `if`/`repeat` condition or as a value,
+//! and a backward jump target starts a loop. Nested blocks are parsed with
+//! the same operand stack and must leave it as they found it.
+//!
+//! Syntax nodes are buffered per instruction and collected into a [`Block`]
+//! when the block that contains them is complete. This lets a local
+//! declaration discovered late be placed at the instruction that pushed its
+//! initial value.
 
 use super::ast::{
-    Assign, BinExpr, BinOp, Block, Call, CondExpr, CondOp, Expr, Field, Ident, IfHead, Index, Lit,
-    LocalVar, Node, Stmt, TableCons, UnaryExpr, UnaryOp, Var,
+    Assign, BinExpr, BinOp, Block, Call, Expr, Field, GenericFor, Ident, IfBlock, Index, Lit,
+    LocalVar, Node, NumericFor, RepeatLoop, Stmt, Syntax, TableCons, UnaryExpr, UnaryOp, Var,
+    WhileLoop,
 };
+use super::branch::{self, Atom, BoolTree, Shape, ValueTail};
+use super::cfg::{Branch, Cfg, Ip, Test};
 use super::decoder::{Op, Proto};
 use crate::errors::{Error, Result};
-use crate::lua40::ast::{IfBlock, Partial, Syntax};
 
 /// Number of positional constructor fields stored by one `OP_SETLIST`.
 ///
@@ -23,14 +38,21 @@ const ASCII_CHARS: [u8; 26] = *b"abcdefghijklmnopqrstuvwxyz";
 pub struct Parser<'a> {
     proto: &'a Proto,
 
+    /// Jump targets and edges of the prototype's instructions.
+    cfg: Cfg<'a>,
+
     /// Stack that mimics the operand stack used in the virtual machine.
     stack: Vec<StackValue>,
 
     /// Space for the syntax tree nodes that are being built.
     nodes: Vec<Vec<Node>>,
 
-    /// Stack of block spans.
-    blocks: Vec<BlockSpan>,
+    /// Loops enclosing the code being parsed, innermost last.
+    loops: Vec<LoopFrame>,
+
+    /// Condition of the `repeat` loop being parsed, set when its `until`
+    /// cluster is reached.
+    until: Option<Expr>,
 
     /// Stack offset where local variables end.
     local_end: u32,
@@ -45,18 +67,31 @@ pub struct Parser<'a> {
     local_namer: Namer,
 }
 
-/// Instruction pointer.
-///
-/// Acts as the identifier for an instruction within the current function.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Ip(u32);
+/// Loop enclosing the code being parsed.
+#[derive(Debug, Clone, Copy)]
+struct LoopFrame {
+    /// First instruction after the loop, where `break` goes.
+    exit: Ip,
+}
 
-#[derive(Debug)]
-struct BlockSpan {
-    /// Instruction where the block started.
-    start: Ip,
-    /// Instruction right after the last instruction in the block.
+/// Statement block being parsed.
+#[derive(Debug, Clone, Copy)]
+struct Scope {
+    /// Instruction right after the last instruction of the block.
     end: Ip,
+    /// Head of the `repeat` loop whose body is this block. A condition whose
+    /// false exit returns there is the loop's `until` condition.
+    until_head: Option<Ip>,
+}
+
+/// Context in which an instruction is parsed.
+#[derive(Debug, Clone, Copy)]
+enum Mode {
+    /// Statement level of a block.
+    Block(Scope),
+    /// Inside an expression, such as the operands of a condition; only
+    /// instructions that build values are valid.
+    Expr,
 }
 
 /// Value in one operand-stack slot above the active locals.
@@ -125,23 +160,17 @@ fn err_stack_underflow() -> Error {
     Error::new_parser("operand stack underflow")
 }
 
-fn err_partial_expected() -> Error {
-    Error::new_parser("expected partial statement")
-}
-
-fn err_node_none() -> Error {
-    Error::new_parser("no syntax node for bytecode")
-}
-
 // ============================================================================
 
 impl<'a> Parser<'a> {
     pub fn new(root: &'a Proto) -> Self {
         Self {
             proto: root,
+            cfg: Cfg::new(&root.ops),
             stack: vec![],
             nodes: (0..root.ops.len()).map(|_| Vec::new()).collect(),
-            blocks: vec![],
+            loops: vec![],
+            until: None,
             local_end: root.num_params,
             locals: vec![],
             local_namer: Namer::new(&ASCII_CHARS),
@@ -156,87 +185,166 @@ impl<'a> Parser<'a> {
             ))
             .into();
         }
+        let source = format!("{:?}", self.proto.source);
+        self.cfg.validate().map_err(|error| error.at(&source))?;
 
-        for (index, op) in self.proto.ops.iter().enumerate() {
-            let ip = Ip(u32::try_from(index)
-                .map_err(|_| Error::new_parser("instruction index cannot be represented"))?);
-            while self.blocks.last().is_some_and(|block| ip == block.end) {
-                self.end_block().map_err(|error| {
-                    error.with_context(format!("{:?}@ip{ip}", self.proto.source))
-                })?;
-            }
+        // The function body is every instruction before the final `OP_END`.
+        let end = self.cfg.end();
+        let scope = Scope {
+            end,
+            until_head: None,
+        };
+        self.parse_statements(Ip(0), scope, None)
+            .map_err(|error| error.at(&source))?;
+        let root = self.collect_block(Ip(0), end);
 
-            if matches!(op, Op::End) {
-                break;
-            }
+        Ok(Syntax { root, debug: () })
+    }
+}
 
-            let result = match op {
-                Op::Return { stack_offset } => self.parse_return(ip, *stack_offset),
-                Op::Call {
-                    stack_offset,
-                    results,
-                } => self.parse_call(ip, *stack_offset, *results),
-                Op::TailCall {
-                    stack_offset,
-                    return_offset,
-                } => self.parse_tail_call(ip, *stack_offset, *return_offset),
-                Op::PushNil { count } => self.parse_push_nil(ip, *count),
-                Op::Pop { n } => self.parse_pop(ip, *n),
-                Op::PushInt { value } => self.push_expr(ip, Expr::Literal(Lit::Int(*value))),
-                Op::PushString { string_id } => self.parse_push_string(ip, *string_id),
-                Op::PushNum { number_id } => self.parse_push_number(ip, *number_id, false),
-                Op::PushNegNum { number_id } => self.parse_push_number(ip, *number_id, true),
-                Op::GetLocal { stack_offset } => self.parse_get_local(ip, *stack_offset),
-                Op::GetGlobal { string_id } => self.parse_get_global(ip, *string_id),
-                Op::SetLocal { stack_offset } => self.parse_set_local(ip, *stack_offset),
-                Op::SetGlobal { string_id } => self.parse_set_global(ip, *string_id),
-                Op::GetTable => self.parse_get_table(ip),
-                Op::GetDotted { string_id } => self.parse_get_dotted(ip, *string_id),
-                Op::GetIndexed { stack_offset } => self.parse_get_indexed(ip, *stack_offset),
-                Op::PushSelf { string_id } => self.parse_push_self(ip, *string_id),
-                Op::CreateTable { array_size } => self.parse_create_table(ip, *array_size),
-                Op::SetTable {
-                    table_offset,
-                    pop_count,
-                } => self.parse_set_table(ip, *table_offset, *pop_count),
-                Op::SetList { block_index, count } => self.parse_set_list(*block_index, *count),
-                Op::SetMap { count } => self.parse_set_map(*count),
-                Op::Add => self.parse_binary_op(ip, BinOp::Add),
-                Op::AddI { value } => self.parse_add_immediate(ip, *value),
-                Op::Sub => self.parse_binary_op(ip, BinOp::Sub),
-                Op::Mult => self.parse_binary_op(ip, BinOp::Mult),
-                Op::Div => self.parse_binary_op(ip, BinOp::Div),
-                Op::Pow => self.parse_binary_op(ip, BinOp::Pow),
-                Op::Concat { count } => self.parse_concat(ip, *count),
-                Op::Minus => self.parse_unary_op(ip, UnaryOp::Minus),
-                Op::Not => self.parse_unary_op(ip, UnaryOp::Not),
-                Op::JumpLe { offset } => self.parse_jump_le(ip, *offset),
-                unsupported => Err(Error::new_parser(format!(
-                    "unsupported opcode during parsing: {unsupported:?}"
-                ))),
+/// Statements and dispatch.
+impl<'a> Parser<'a> {
+    /// Format the location of an instruction for error messages.
+    fn location(&self, ip: Ip) -> String {
+        format!("{:?}@ip{ip}", self.proto.source)
+    }
+
+    /// Parse the statements of a block, from `start` to `scope.end`.
+    ///
+    /// A backward jump target at a statement boundary is a loop head,
+    /// except at `skip_loop_head`, the head of a loop whose body this is.
+    fn parse_statements(
+        &mut self,
+        start: Ip,
+        scope: Scope,
+        skip_loop_head: Option<Ip>,
+    ) -> Result<()> {
+        let mut ip = start;
+        while ip < scope.end {
+            let looped = if skip_loop_head == Some(ip) {
+                None
+            } else {
+                self.parse_loop(ip, scope.end)
+                    .map_err(|error| error.at(self.location(ip)))?
             };
-            result
-                .map_err(|error| error.with_context(format!("{:?}@ip{ip}", self.proto.source)))?;
+            ip = match looped {
+                Some(next) => next,
+                None => self.parse_instruction(ip, Mode::Block(scope))?,
+            };
         }
-
-        if let Some(block) = self.blocks.last() {
+        if ip != scope.end {
             return Error::new_parser(format!(
-                "conditional block beginning at ip{} has no closing instruction",
-                block.start
+                "statement runs past the end of its block at ip{}",
+                scope.end
             ))
-            .with_context(format!("{:?}", self.proto.source))
+            .at(self.location(ip))
             .into();
         }
-
-        let block = Block {
-            nodes: self.nodes.iter_mut().flat_map(std::mem::take).collect(),
-        };
-
-        Ok(Syntax {
-            root: block,
-            debug: (),
-        })
+        Ok(())
     }
+
+    /// Parse the instructions of an expression in `[start, end)`.
+    fn parse_expression(&mut self, start: Ip, end: Ip) -> Result<()> {
+        let mut ip = start;
+        while ip < end {
+            ip = self.parse_instruction(ip, Mode::Expr)?;
+        }
+        if ip != end {
+            return Error::new_parser(format!("expression runs past its end at ip{end}"))
+                .at(self.location(ip))
+                .into();
+        }
+        Ok(())
+    }
+
+    /// Parse the instruction at `ip`, or the construct that it starts, and
+    /// return the instruction to continue at.
+    fn parse_instruction(&mut self, ip: Ip, mode: Mode) -> Result<Ip> {
+        self.parse_instruction_at(ip, mode)
+            .map_err(|error| error.at(self.location(ip)))
+    }
+
+    fn parse_instruction_at(&mut self, ip: Ip, mode: Mode) -> Result<Ip> {
+        let op = self
+            .cfg
+            .op(ip)
+            .ok_or_else(|| Error::new_parser("instruction is outside the function"))?;
+        match self.cfg.branch(ip) {
+            Some(Branch::Cond { test, .. }) => return self.parse_condition(ip, test, mode),
+            Some(Branch::Jump { target }) => return self.parse_break(ip, target, mode, 0),
+            Some(Branch::ForPrep { target }) => return self.parse_numeric_for(ip, target, mode),
+            Some(Branch::LForPrep { target }) => return self.parse_generic_for(ip, target, mode),
+            Some(Branch::ForLoop { .. } | Branch::LForLoop { .. } | Branch::PushNilJump { .. }) => {
+                return Error::new_parser(format!(
+                    "{} is outside the construct that it belongs to",
+                    op_name(op)
+                ))
+                .into()
+            }
+            None => {}
+        }
+
+        match op {
+            Op::End => Error::new_parser("OP_END before the end of the function").into(),
+            Op::Return { stack_offset } => self.parse_return(ip, *stack_offset),
+            Op::Call {
+                stack_offset,
+                results,
+            } => self.parse_call(ip, *stack_offset, *results),
+            Op::TailCall {
+                stack_offset,
+                return_offset,
+            } => self.parse_tail_call(ip, *stack_offset, *return_offset),
+            Op::PushNil { count } => self.parse_push_nil(ip, *count),
+            Op::Pop { n } => {
+                if let Some(next) = self.parse_break_after_pop(ip, *n, mode)? {
+                    return Ok(next);
+                }
+                self.parse_pop(ip, *n)
+            }
+            Op::PushInt { value } => self.push_expr(ip, Expr::Literal(Lit::Int(*value))),
+            Op::PushString { string_id } => self.parse_push_string(ip, *string_id),
+            Op::PushNum { number_id } => self.parse_push_number(ip, *number_id, false),
+            Op::PushNegNum { number_id } => self.parse_push_number(ip, *number_id, true),
+            Op::GetLocal { stack_offset } => self.parse_get_local(ip, *stack_offset),
+            Op::GetGlobal { string_id } => self.parse_get_global(ip, *string_id),
+            Op::SetLocal { stack_offset } => self.parse_set_local(ip, *stack_offset),
+            Op::SetGlobal { string_id } => self.parse_set_global(ip, *string_id),
+            Op::GetTable => self.parse_get_table(ip),
+            Op::GetDotted { string_id } => self.parse_get_dotted(ip, *string_id),
+            Op::GetIndexed { stack_offset } => self.parse_get_indexed(ip, *stack_offset),
+            Op::PushSelf { string_id } => self.parse_push_self(ip, *string_id),
+            Op::CreateTable { array_size } => self.parse_create_table(ip, *array_size),
+            Op::SetTable {
+                table_offset,
+                pop_count,
+            } => self.parse_set_table(ip, *table_offset, *pop_count),
+            Op::SetList { block_index, count } => self.parse_set_list(*block_index, *count),
+            Op::SetMap { count } => self.parse_set_map(*count),
+            Op::Add => self.parse_binary_op(ip, BinOp::Add),
+            Op::AddI { value } => self.parse_add_immediate(ip, *value),
+            Op::Sub => self.parse_binary_op(ip, BinOp::Sub),
+            Op::Mult => self.parse_binary_op(ip, BinOp::Mult),
+            Op::Div => self.parse_binary_op(ip, BinOp::Div),
+            Op::Pow => self.parse_binary_op(ip, BinOp::Pow),
+            Op::Concat { count } => self.parse_concat(ip, *count),
+            Op::Minus => self.parse_unary_op(ip, UnaryOp::Minus),
+            Op::Not => self.parse_unary_op(ip, UnaryOp::Not),
+            unsupported => Err(Error::new_parser(format!(
+                "unsupported opcode during parsing: {unsupported:?}"
+            ))),
+        }?;
+        Ok(ip.offset(1))
+    }
+}
+
+/// Name of an instruction's opcode for error messages.
+fn op_name(op: &Op) -> String {
+    op.to_string()
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_owned()
 }
 
 impl<'a> Parser<'a> {
@@ -703,41 +811,6 @@ impl<'a> Parser<'a> {
         }
         self.emit_node(ip, Node::Stmt(Stmt::Return(values)))
     }
-
-    fn parse_jump_le(&mut self, ip: Ip, offset: i32) -> Result<()> {
-        let next = i64::from(ip.0) + 1;
-        let target = next
-            .checked_add(i64::from(offset))
-            .ok_or_else(|| Error::new_parser("jump address overflow"))?;
-        let instruction_count = i64::try_from(self.proto.ops.len())
-            .map_err(|_| Error::new_parser("instruction count cannot be represented"))?;
-        if target < 0 || target >= instruction_count {
-            return Error::new_parser("jump destination out of bounds").into();
-        }
-        if target <= i64::from(ip.0) {
-            return Error::new_parser("backward conditional branches are not supported").into();
-        }
-        let target =
-            u32::try_from(target).map_err(|_| Error::new_parser("jump address overflow"))?;
-        self.start_block(ip, Ip(target));
-
-        if self.stack.len() < 2 {
-            return Err(err_stack_underflow());
-        }
-        let rhs = self.pop_expr()?;
-        let lhs = self.pop_expr()?;
-        self.emit_node(
-            ip,
-            IfHead {
-                expr: CondExpr::Binary {
-                    op: CondOp::Le.invert(),
-                    lhs,
-                    rhs,
-                },
-            }
-            .into(),
-        )
-    }
 }
 
 /// Table operations.
@@ -980,60 +1053,600 @@ impl TableBuilder {
     }
 }
 
+/// Control flow.
+///
+/// Every construct is reconstructed from the shapes that `lparser.c` and
+/// `lcode.c` emit. Instruction ranges are half-open: `[start, end)`.
 impl<'a> Parser<'a> {
-    /// Start a new block.
-    fn start_block(&mut self, start: Ip, end: Ip) {
-        self.blocks.push(BlockSpan { start, end })
+    /// Absolute operand-stack depth: active locals plus pending values.
+    fn depth(&self) -> Result<u32> {
+        u32::try_from(self.stack.len())
+            .ok()
+            .and_then(|pending| self.local_end.checked_add(pending))
+            .ok_or_else(|| Error::new_parser("operand stack size overflows"))
     }
 
-    fn end_block(&mut self) -> Result<()> {
-        if let Some(BlockSpan { start, end }) = self.blocks.pop() {
-            if end.0 <= start.0 {
-                return Error::new_parser("conditional block has an invalid span").into();
-            }
-            let body_nodes = self.nodes[start.as_usize() + 1..end.as_usize()]
-                .iter_mut()
-                .flat_map(std::mem::take)
-                .collect();
-            let body = Block { nodes: body_nodes };
-
-            match self.take_partial(start)? {
-                Partial::If(if_head) => {
-                    let IfHead { expr } = *if_head;
-                    self.nodes[start.as_usize()].push(Node::Stmt(Stmt::If(IfBlock {
-                        head: expr,
-                        then: body,
-                        else_: None,
-                    })));
-                }
-                Partial::While | Partial::For => {
-                    return Error::new_parser("unsupported conditional block header").into()
-                }
-            }
+    /// Check that the operand stack has the depth the bytecode implies at
+    /// `ip`.
+    fn check_depth(&self, expected: u32, ip: Ip) -> Result<()> {
+        let depth = self.depth()?;
+        if depth != expected {
+            return Error::new_parser(format!(
+                "operand stack holds {depth} slots at ip{ip}, but the condition expects {expected}"
+            ))
+            .into();
         }
-
         Ok(())
     }
 
-    fn take_partial(&mut self, ip: Ip) -> Result<Partial> {
-        self.nodes[ip.as_usize()]
-            .pop()
-            .ok_or_else(err_node_none)?
-            .into_partial()
-            .ok_or_else(err_partial_expected)
+    /// Declare every value pending on the operand stack as a local.
+    ///
+    /// At a statement boundary the reference compiler keeps exactly the
+    /// active locals on the stack (`fs->stacklevel == fs->nactloc`), so
+    /// pending values there are locals whose declarations are still unseen.
+    /// Declaring them before a nested block keeps the block from changing
+    /// the stack below it.
+    fn promote_pending_locals(&mut self, ip: Ip) -> Result<()> {
+        if self.stack.is_empty() {
+            return Ok(());
+        }
+        let top = self.depth()? - 1;
+        self.promote_stack_locals(top, ip)
+    }
+
+    /// Collect the statements emitted in `[start, end)` into a block.
+    fn collect_block(&mut self, start: Ip, end: Ip) -> Block {
+        let nodes = self
+            .nodes
+            .get_mut(start.as_usize()..end.as_usize())
+            .map(|slots| slots.iter_mut().flat_map(std::mem::take).collect())
+            .unwrap_or_default();
+        Block { nodes }
+    }
+
+    /// Parse a nested block in `[start, end)` and check that it leaves the
+    /// operand stack and locals as it found them, as every branch of a
+    /// structured statement must.
+    fn parse_nested_block(
+        &mut self,
+        start: Ip,
+        scope: Scope,
+        skip_loop_head: Option<Ip>,
+    ) -> Result<Block> {
+        let before = (self.local_end, self.stack.len());
+        self.parse_statements(start, scope, skip_loop_head)?;
+        let after = (self.local_end, self.stack.len());
+        if after != before {
+            return Error::new_parser(format!(
+                "block ending at ip{} leaves {} locals and {} pending values, \
+                 but it began with {} locals and {} pending values",
+                scope.end, after.0, after.1, before.0, before.1
+            ))
+            .into();
+        }
+        Ok(self.collect_block(start, scope.end))
+    }
+
+    /// Parse a block that is one branch of a statement.
+    fn parse_branch(&mut self, start: Ip, end: Ip) -> Result<Block> {
+        let scope = Scope {
+            end,
+            until_head: None,
+        };
+        self.parse_nested_block(start, scope, None)
+    }
+
+    /// Check whether a jump to `target` leaves the innermost loop.
+    fn is_break(&self, target: Ip) -> bool {
+        self.loops
+            .last()
+            .is_some_and(|frame| self.cfg.chain_reaches(frame.exit, target))
+    }
+
+    /// `OP_JMP J` at statement level: `break`.
+    ///
+    /// Other unconditional jumps are consumed by the constructs they belong
+    /// to. `breakstat` pops the locals of the blocks being left with an
+    /// `OP_POP n` before the jump (parsed by [`Self::parse_break_after_pop`])
+    /// and pushes `n` dead `nil`s after it to keep the compiler's stack
+    /// count; neither changes the stack of the code that follows.
+    fn parse_break(&mut self, ip: Ip, target: Ip, mode: Mode, popped: u32) -> Result<Ip> {
+        let Mode::Block(scope) = mode else {
+            return Error::new_parser(format!("jump to ip{target} inside an expression")).into();
+        };
+        if !self.is_break(target) {
+            return Error::new_parser(format!(
+                "jump to ip{target} does not belong to a structured statement"
+            ))
+            .into();
+        }
+        self.emit_node(ip, Node::Stmt(Stmt::Break))?;
+        let next = ip.offset(1);
+        let restores = popped > 0
+            && next < scope.end
+            && matches!(self.cfg.op(next), Some(Op::PushNil { count }) if *count == popped);
+        Ok(if restores { next.offset(1) } else { next })
+    }
+
+    /// `OP_POP n` followed by a `break`: the pop belongs to the `break`.
+    fn parse_break_after_pop(&mut self, ip: Ip, popped: u32, mode: Mode) -> Result<Option<Ip>> {
+        let jump = ip.offset(1);
+        match (mode, self.cfg.branch(jump)) {
+            (Mode::Block(_), Some(Branch::Jump { target })) if self.is_break(target) => self
+                .parse_break(jump, target, mode, popped)
+                .map(Some)
+                .map_err(|error| error.at(self.location(jump))),
+            _ => Ok(None),
+        }
+    }
+
+    /// A conditional jump: start of a condition cluster.
+    fn parse_condition(&mut self, ip: Ip, test: Test, mode: Mode) -> Result<Ip> {
+        let operands = test.operands();
+        let base = self
+            .depth()?
+            .checked_sub(operands)
+            .filter(|&base| base >= self.local_end)
+            .ok_or_else(err_stack_underflow)?;
+        match branch::discover(&self.cfg, ip, base)? {
+            Shape::Value {
+                atoms,
+                tree,
+                tail,
+                end,
+            } => self.parse_value_cluster(&atoms, &tree, tail, end, base),
+            Shape::Statement {
+                atoms,
+                tree,
+                body,
+                exit,
+            } => {
+                let Mode::Block(scope) = mode else {
+                    return Error::new_parser("statement condition inside an expression").into();
+                };
+                let exprs = self.parse_atoms(&atoms, base, true)?;
+                let cond = build_tree(&tree, exprs, None)?;
+                self.parse_if_or_until(ip, cond, body, exit, scope)
+            }
+        }
+    }
+
+    /// Parse the operands of a cluster's atoms, given that the first atom's
+    /// operands are already on the operand stack, and return one expression
+    /// per atom.
+    ///
+    /// For a statement condition, values pending below the first atom are
+    /// declared as locals once its operands are taken.
+    fn parse_atoms(&mut self, atoms: &[Atom], base: u32, statement: bool) -> Result<Vec<Expr>> {
+        let mut exprs = Vec::with_capacity(atoms.len());
+        for (index, atom) in atoms.iter().enumerate() {
+            if let Some(previous) = index.checked_sub(1).map(|previous| &atoms[previous]) {
+                self.parse_expression(previous.fallthrough(), atom.jump)?;
+            }
+            self.check_depth(base + atom.test.operands(), atom.jump)?;
+            exprs.push(self.pop_atom(atom)?);
+            if index == 0 && statement {
+                self.promote_pending_locals(atom.jump)?;
+            }
+        }
+        Ok(exprs)
+    }
+
+    /// Pop the operands of one atom as the expression it tests.
+    fn pop_atom(&mut self, atom: &Atom) -> Result<Expr> {
+        Ok(match atom.test {
+            Test::Compare(op) => {
+                let rhs = self.pop_expr()?;
+                let lhs = self.pop_expr()?;
+                Expr::Binary(Box::new(BinExpr { op, lhs, rhs }))
+            }
+            // `x ~= nil` compiles to `OP_JMPT`; in a value it yields `1`.
+            Test::True if atom.boolean_exit => Expr::Binary(Box::new(BinExpr {
+                op: BinOp::Ne,
+                lhs: self.pop_expr()?,
+                rhs: Expr::Literal(Lit::Nil),
+            })),
+            Test::True | Test::False | Test::OnTrue | Test::OnFalse => self.pop_expr()?,
+        })
+    }
+
+    /// Parse a value cluster and push its expression; return its end.
+    fn parse_value_cluster(
+        &mut self,
+        atoms: &[Atom],
+        tree: &BoolTree,
+        tail: ValueTail,
+        end: Ip,
+        base: u32,
+    ) -> Result<Ip> {
+        let exprs = self.parse_atoms(atoms, base, false)?;
+        let tail_expr = match tail {
+            ValueTail::Boolean { .. } => None,
+            ValueTail::Value {
+                start,
+                end: value_end,
+            }
+            | ValueTail::ValueThenBoolean {
+                start,
+                jump: value_end,
+            } => {
+                self.parse_expression(start, value_end)?;
+                self.check_depth(base + 1, value_end)?;
+                Some(self.pop_expr()?)
+            }
+        };
+        let expr = build_tree(tree, exprs, tail_expr)?;
+        let origin = atoms
+            .first()
+            .map(|atom| atom.jump)
+            .ok_or_else(|| Error::new_parser("value cluster has no atoms"))?;
+        self.push_expr(origin, expr)?;
+        Ok(end)
+    }
+
+    /// Reconstruct the statement whose condition `cond` holds when control
+    /// reaches `body` and fails when it reaches `exit`.
+    ///
+    /// In the body of a `repeat` loop, a condition that fails back to the
+    /// loop head is the `until` condition. Otherwise it is an `if`:
+    ///
+    /// ```text
+    /// if c then A end           c; A; exit:
+    /// if c then A else B end    c; A; JMP end; exit: B; end:
+    /// ```
+    ///
+    /// `elseif` is an `if` that forms the whole `else` block. Jumps to an
+    /// `OP_JMP` are threaded to that jump's target, so `exit` or `end` may
+    /// lie past the enclosing block, or before it in a loop; they are then
+    /// resolved through the jump that closes the enclosing block.
+    fn parse_if_or_until(
+        &mut self,
+        at: Ip,
+        cond: Expr,
+        body: Ip,
+        exit: Ip,
+        scope: Scope,
+    ) -> Result<Ip> {
+        if body > scope.end {
+            return Error::new_parser(format!(
+                "condition runs past the end of its block at ip{}",
+                scope.end
+            ))
+            .into();
+        }
+        if scope.until_head == Some(exit) {
+            if body != scope.end {
+                return Error::new_parser(format!(
+                    "repeat condition ends at ip{body}, before the end of the loop at ip{}",
+                    scope.end
+                ))
+                .into();
+            }
+            self.until = Some(cond);
+            return Ok(body);
+        }
+
+        let end = scope.end;
+        let (then_end, else_range, if_end) = if body <= exit && exit <= end {
+            // The instruction before the false exit may be the jump that
+            // skips the `else` block.
+            let escape = exit
+                .0
+                .checked_sub(1)
+                .map(Ip)
+                .filter(|&jump| jump >= body)
+                .and_then(|jump| match self.cfg.branch(jump) {
+                    Some(Branch::Jump { target }) => Some((jump, target)),
+                    _ => None,
+                });
+            match escape {
+                Some((jump, target)) if exit <= target && target <= end => {
+                    (jump, Some((exit, target)), target)
+                }
+                Some((jump, target)) if !self.is_break(target) => {
+                    match self.cfg.threaded_end(exit, end, target) {
+                        Some(else_end) => (jump, Some((exit, else_end)), else_end),
+                        None => (exit, None, exit),
+                    }
+                }
+                _ => (exit, None, exit),
+            }
+        } else if let Some(then_end) = self.cfg.threaded_end(body, end, exit) {
+            (then_end, None, then_end)
+        } else if exit < body {
+            return Error::new_parser(format!(
+                "backward conditional branch to ip{exit} does not close an enclosing loop"
+            ))
+            .into();
+        } else {
+            return Error::new_parser(format!(
+                "conditional branch to ip{exit} leaves the enclosing block ending at ip{end}"
+            ))
+            .into();
+        };
+
+        let then = self.parse_branch(body, then_end)?;
+        let else_ = match else_range {
+            Some((start, else_end)) => Some(self.parse_branch(start, else_end)?),
+            None => None,
+        };
+        self.emit_node(
+            at,
+            Node::Stmt(Stmt::If(Box::new(IfBlock { cond, then, else_ }))),
+        )?;
+        Ok(if_end)
+    }
+
+    /// Parse the loop starting at `head`, if `head` is the target of a
+    /// backward jump from the block ending at `end`.
+    fn parse_loop(&mut self, head: Ip, end: Ip) -> Result<Option<Ip>> {
+        if let Some(back) = self.cfg.while_back_jump(head, end) {
+            return self.parse_while(head, back).map(Some);
+        }
+        if let Some(back) = self.cfg.repeat_back_jump(head, end) {
+            return self.parse_repeat(head, back).map(Some);
+        }
+        Ok(None)
+    }
+
+    /// `while` loop from `head` to the backward `OP_JMP` at `back`:
+    ///
+    /// ```text
+    /// while c do A end    head: c; A; JMP head; exit:
+    /// while 1 do A end    head: A; JMP head
+    /// ```
+    ///
+    /// `lcode.c` removes the test of a constant true condition, so a loop
+    /// without a condition that exits at `back + 1` is `while 1`.
+    fn parse_while(&mut self, head: Ip, back: Ip) -> Result<Ip> {
+        self.promote_pending_locals(head)?;
+        let base = self.depth()?;
+        let exit = back.offset(1);
+        let condition = branch::first_atom(&self.cfg, head, base)
+            .filter(|&jump| jump < back)
+            .and_then(|jump| branch::discover(&self.cfg, jump, base).ok())
+            .and_then(|shape| match shape {
+                Shape::Statement {
+                    atoms,
+                    tree,
+                    body,
+                    exit: false_exit,
+                } if body <= back && self.cfg.chain_reaches(exit, false_exit) => {
+                    Some((atoms, tree, body))
+                }
+                _ => None,
+            });
+        let (cond, body_start, skip_loop_head) = match condition {
+            Some((atoms, tree, body)) => {
+                let first = atoms
+                    .first()
+                    .map(|atom| atom.jump)
+                    .ok_or_else(|| Error::new_parser("loop condition has no atoms"))?;
+                self.parse_expression(head, first)?;
+                let exprs = self.parse_atoms(&atoms, base, true)?;
+                (build_tree(&tree, exprs, None)?, body, None)
+            }
+            None => (Expr::Literal(Lit::Int(1)), head, Some(head)),
+        };
+
+        let scope = Scope {
+            end: back,
+            until_head: None,
+        };
+        self.loops.push(LoopFrame { exit });
+        let body = self.parse_nested_block(body_start, scope, skip_loop_head);
+        self.loops.pop();
+        let body = body?;
+        self.emit_node(
+            head,
+            Node::Stmt(Stmt::While(Box::new(WhileLoop { cond, body }))),
+        )?;
+        Ok(exit)
+    }
+
+    /// `repeat` loop from `head` to the backward conditional jump at `back`:
+    ///
+    /// ```text
+    /// repeat A until c    head: A; c (false exit to head); exit:
+    /// ```
+    fn parse_repeat(&mut self, head: Ip, back: Ip) -> Result<Ip> {
+        self.promote_pending_locals(head)?;
+        let exit = back.offset(1);
+        let scope = Scope {
+            end: exit,
+            until_head: Some(head),
+        };
+        self.loops.push(LoopFrame { exit });
+        let body = self.parse_nested_block(head, scope, Some(head));
+        self.loops.pop();
+        let body = body?;
+        let cond = self.until.take().ok_or_else(|| {
+            Error::new_parser(format!(
+                "loop with a backward branch at ip{back} has no until condition"
+            ))
+        })?;
+        self.emit_node(
+            head,
+            Node::Stmt(Stmt::Repeat(Box::new(RepeatLoop { body, cond }))),
+        )?;
+        Ok(exit)
+    }
+
+    /// Check a `for` loop's shape: the prepare instruction at `prep` jumps
+    /// to `exit`, right after the loop instruction, which jumps back to the
+    /// first body instruction. Return the loop instruction's position.
+    fn check_for_shape(&self, prep: Ip, exit: Ip, scope: Scope) -> Result<Ip> {
+        let back = exit.0.checked_sub(1).map(Ip).filter(|&back| back > prep);
+        let closes = back.is_some_and(|back| {
+            matches!(
+                (self.cfg.branch(prep), self.cfg.branch(back)),
+                (Some(Branch::ForPrep { .. }), Some(Branch::ForLoop { target }))
+                    | (Some(Branch::LForPrep { .. }), Some(Branch::LForLoop { target }))
+                    if target == prep.offset(1)
+            )
+        });
+        match back {
+            Some(back) if closes && exit <= scope.end => Ok(back),
+            _ => Error::new_parser(format!(
+                "loop preparation jumps to ip{exit}, which does not follow a matching \
+                 loop instruction in the enclosing block"
+            ))
+            .into(),
+        }
+    }
+
+    /// Bind the control locals of a `for` loop starting at `body`.
+    ///
+    /// `names` gives the fixed names of the hidden control slots; the others
+    /// are named from debug information or generated.
+    fn bind_loop_locals(&mut self, body: Ip, names: &[Option<&str>]) -> Result<Vec<String>> {
+        let count = u32::try_from(names.len())
+            .map_err(|_| Error::new_parser("loop local count cannot be represented"))?;
+        let required = self
+            .depth()?
+            .checked_add(count)
+            .ok_or_else(|| Error::new_parser("local stack size overflows"))?;
+        if required > self.proto.max_stack {
+            return Error::new_parser(format!(
+                "loop locals need {required} stack slots, maximum is {}",
+                self.proto.max_stack
+            ))
+            .into();
+        }
+        let mut bound = Vec::with_capacity(names.len());
+        for fixed in names {
+            let stack_offset = self.local_end;
+            let name = match self.debug_local_name(stack_offset, body) {
+                Some(name) => name,
+                None => match fixed {
+                    Some(fixed) => (*fixed).to_owned(),
+                    None => self.local_namer.next(),
+                },
+            };
+            self.locals.push(Local {
+                name: name.clone(),
+                stack_offset,
+            });
+            self.local_end += 1;
+            bound.push(name);
+        }
+        Ok(bound)
+    }
+
+    /// Remove the `count` innermost locals, which go out of scope.
+    fn unbind_locals(&mut self, count: u32) {
+        self.local_end = self.local_end.saturating_sub(count);
+        self.locals
+            .retain(|local| local.stack_offset < self.local_end);
+    }
+
+    /// `OP_FORPREP J`: `init limit step -> init limit step`, starting a
+    /// numeric `for` loop whose three values become the loop variable and
+    /// the hidden `(limit)` and `(step)` locals:
+    ///
+    /// ```text
+    /// for v = a, b, s do A end    a; b; s; FORPREP exit; A; FORLOOP body; exit:
+    /// ```
+    ///
+    /// `fornum` pushes the step `1` when the source has none.
+    fn parse_numeric_for(&mut self, ip: Ip, exit: Ip, mode: Mode) -> Result<Ip> {
+        let Mode::Block(scope) = mode else {
+            return Error::new_parser("for loop inside an expression").into();
+        };
+        let back = self.check_for_shape(ip, exit, scope)?;
+        let mut values = self.pop_exprs(3)?.into_iter();
+        let (Some(start), Some(limit), Some(step)) = (values.next(), values.next(), values.next())
+        else {
+            return Err(err_stack_underflow());
+        };
+        self.promote_pending_locals(ip)?;
+        let body_start = ip.offset(1);
+        let names = self.bind_loop_locals(body_start, &[None, Some("(limit)"), Some("(step)")])?;
+        self.loops.push(LoopFrame { exit });
+        let body = self.parse_branch(body_start, back);
+        self.loops.pop();
+        self.unbind_locals(3);
+        let body = body?;
+        let step = match step {
+            Expr::Literal(Lit::Int(1)) => None,
+            step => Some(step),
+        };
+        self.emit_node(
+            ip,
+            Node::Stmt(Stmt::NumericFor(Box::new(NumericFor {
+                var: Ident::new(&names[0]),
+                start,
+                limit,
+                step,
+                body,
+            }))),
+        )?;
+        Ok(exit)
+    }
+
+    /// `OP_LFORPREP J`: `t -> t k v`, starting a table traversal whose table
+    /// becomes the hidden `(table)` local and whose key and value are the
+    /// loop variables:
+    ///
+    /// ```text
+    /// for k, v in t do A end    t; LFORPREP exit; A; LFORLOOP body; exit:
+    /// ```
+    fn parse_generic_for(&mut self, ip: Ip, exit: Ip, mode: Mode) -> Result<Ip> {
+        let Mode::Block(scope) = mode else {
+            return Error::new_parser("for loop inside an expression").into();
+        };
+        let back = self.check_for_shape(ip, exit, scope)?;
+        let table = self.pop_expr()?;
+        self.promote_pending_locals(ip)?;
+        let body_start = ip.offset(1);
+        let names = self.bind_loop_locals(body_start, &[Some("(table)"), None, None])?;
+        self.loops.push(LoopFrame { exit });
+        let body = self.parse_branch(body_start, back);
+        self.loops.pop();
+        self.unbind_locals(3);
+        let body = body?;
+        self.emit_node(
+            ip,
+            Node::Stmt(Stmt::GenericFor(Box::new(GenericFor {
+                key: Ident::new(&names[1]),
+                value: Ident::new(&names[2]),
+                table,
+                body,
+            }))),
+        )?;
+        Ok(exit)
     }
 }
 
-impl Ip {
-    fn as_usize(self) -> usize {
-        self.0 as usize
+/// Build the expression of a boolean tree from its atoms' expressions and
+/// the trailing value of a value cluster.
+fn build_tree(tree: &BoolTree, atoms: Vec<Expr>, tail: Option<Expr>) -> Result<Expr> {
+    fn build(tree: &BoolTree, atoms: &mut [Option<Expr>], tail: &mut Option<Expr>) -> Result<Expr> {
+        let binary = |op, lhs, rhs| Expr::Binary(Box::new(BinExpr { op, lhs, rhs }));
+        Ok(match tree {
+            BoolTree::Atom(index) => atoms
+                .get_mut(*index)
+                .and_then(Option::take)
+                .ok_or_else(|| Error::new_parser(format!("condition atom {index} is missing")))?,
+            BoolTree::Tail => tail
+                .take()
+                .ok_or_else(|| Error::new_parser("value condition has no trailing value"))?,
+            BoolTree::Not(inner) => build(inner, atoms, tail)?.negate(),
+            BoolTree::And(lhs, rhs) => binary(
+                BinOp::And,
+                build(lhs, atoms, tail)?,
+                build(rhs, atoms, tail)?,
+            ),
+            BoolTree::Or(lhs, rhs) => binary(
+                BinOp::Or,
+                build(lhs, atoms, tail)?,
+                build(rhs, atoms, tail)?,
+            ),
+        })
     }
-}
-
-impl fmt::Display for Ip {
-    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        fmt::Display::fmt(&self.0, f)
-    }
+    let mut atoms: Vec<Option<Expr>> = atoms.into_iter().map(Some).collect();
+    let mut tail = tail;
+    build(tree, &mut atoms, &mut tail)
 }
 
 impl Namer {

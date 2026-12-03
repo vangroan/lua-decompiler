@@ -26,8 +26,14 @@ control-flow offsets are part of the implementation contract.
 - `src/lua40.rs` - Lua 4.0 module root and public API re-exports.
 - `src/lua40/decoder.rs` - chunk format, decoder, opcode IR, and prototypes.
 - `src/lua40/ast.rs` - decompiler syntax tree types and AST helper methods.
-- `src/lua40/parser.rs` - bytecode-to-AST parser and VM-stack reconstruction.
+- `src/lua40/cfg.rs` - jump targets, incoming edges, jump threading, and
+  expression stack effects of one prototype.
+- `src/lua40/branch.rs` - static discovery of condition and short-circuit
+  jump clusters, reduced to boolean trees.
+- `src/lua40/parser.rs` - bytecode-to-AST parser, VM-stack reconstruction, and
+  structured control flow.
 - `src/lua40/scribe.rs` - AST-to-Lua source formatter.
+- `src/lua40/control_flow_tests.rs` - end-to-end control-flow fixtures.
 - `src/bin/luad.rs` - `luad` command-line entry point.
 - `vendor/lua40/` - Lua 4.0 reference source and documentation. Consult it when
   implementing or verifying language semantics, but do not copy code into this
