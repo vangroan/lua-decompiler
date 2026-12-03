@@ -23,8 +23,8 @@ control-flow offsets are part of the implementation contract.
 - `src/lib.rs` - crate module entry point.
 - `src/errors.rs` - shared error result type and error categories.
 - `src/reader.rs` - low-level reader types. It is currently a small stub.
-- `src/lua40.rs` - Lua 4.0 chunk format, public decoder types, opcode decoding,
-  and function/prototype structures.
+- `src/lua40.rs` - Lua 4.0 module root and public API re-exports.
+- `src/lua40/decoder.rs` - chunk format, decoder, opcode IR, and prototypes.
 - `src/lua40/ast.rs` - decompiler syntax tree types and AST helper methods.
 - `src/lua40/parser.rs` - bytecode-to-AST parser and VM-stack reconstruction.
 - `src/lua40/scribe.rs` - AST-to-Lua source formatter.

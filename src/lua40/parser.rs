@@ -6,7 +6,7 @@ use std::fmt::{self, Formatter};
 use super::ast::{
     Assign, BinExpr, BinOp, Call, CondExpr, CondOp, Expr, Ident, IfHead, Lit, LocalVar, Node, Stmt,
 };
-use super::{Op, Proto};
+use super::decoder::{Op, Proto};
 use crate::errors::{Error, Result};
 use crate::lua40::ast::{Block, IfBlock, Partial, Syntax};
 
