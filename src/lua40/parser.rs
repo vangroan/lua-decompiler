@@ -53,7 +53,7 @@ use super::ast::{
     Stmt, Syntax, TableCons, UnaryExpr, UnaryOp, Var, WhileLoop,
 };
 use super::branch::{self, Atom, BoolTree, Shape, ValueTail};
-use super::cfg::{Branch, Cfg, Ip, Test};
+use super::cfg::{Branch, Cfg, Ip, Test, MULT_RET};
 use super::decoder::{Op, Proto};
 use crate::errors::{Error, Result};
 
@@ -165,6 +165,15 @@ enum Slot {
     /// implicit first call argument. The expression lives in the
     /// [`Slot::Method`] below it so that it is written only once.
     Receiver,
+    /// Call that keeps all of its results (`OP_CALL A MULT_RET`).
+    ///
+    /// The reference compiler leaves a call open only as the last
+    /// expression of an argument or return list (`explist1` in
+    /// `lparser.c`), and the instruction right after it consumes every
+    /// value up to the stack top: the enclosing `OP_CALL`, or the
+    /// `OP_TAILCALL` or `OP_RETURN` of a `return`. Its results, however many,
+    /// are modelled as this one slot, which only such a list may consume.
+    OpenCall(Box<Call>),
 }
 
 /// Table constructor under construction on the operand stack.
@@ -914,10 +923,7 @@ impl<'a> Parser<'a> {
     fn take_call_operands(&mut self, ip: Ip, stack_offset: u32) -> Result<Call> {
         if stack_offset < self.local_end {
             let name = self.local_name(stack_offset, ip)?;
-            let args = std::mem::take(&mut self.stack)
-                .into_iter()
-                .map(StackValue::into_expr)
-                .collect::<Result<_>>()?;
+            let args = expression_list(std::mem::take(&mut self.stack))?;
             return Ok(Call {
                 name: Expr::Access(Ident::new(name)),
                 method: None,
@@ -953,49 +959,82 @@ impl<'a> Parser<'a> {
             }
             slot => (StackValue { slot, ..function }.into_expr()?, None),
         };
-        let args = values.map(StackValue::into_expr).collect::<Result<_>>()?;
+        let args = expression_list(values)?;
         Ok(Call { name, method, args })
     }
 
+    /// `OP_CALL A B`: `f(at a) v_1..v_n -> r_1..r_b`.
+    ///
+    /// `B = 0` is a call statement and `B = 1` a call expression.
+    /// `B = MULT_RET` keeps all results; the compiler emits it only for the
+    /// last expression of an argument or return list, and the instruction
+    /// right after consumes it (see [`Slot::OpenCall`]). Other counts
+    /// adjust a call to a multiple assignment, which is not supported yet.
     fn parse_call(&mut self, ip: Ip, stack_offset: u32, results: u32) -> Result<()> {
-        if results > 1 {
+        if !matches!(results, 0 | 1 | MULT_RET) {
             return Error::new_parser(format!(
-                "calls returning {results} values are not supported in this expression context"
+                "calls returning {results} values (multiple assignment) are not supported"
             ))
             .into();
         }
-        let call = self.take_call_operands(ip, stack_offset)?;
-        if results == 0 {
-            self.emit_node(ip, Node::Stmt(Stmt::Call(Box::new(call))))
-        } else {
-            self.push_expr(ip, Expr::Call(Box::new(call)))
+        let call = Box::new(self.take_call_operands(ip, stack_offset)?);
+        match results {
+            0 => self.emit_node(ip, Node::Stmt(Stmt::Call(call))),
+            1 => self.push_expr(ip, Expr::Call(call)),
+            _ => self.push_slot(ip, Slot::OpenCall(call)),
         }
     }
 
+    /// `OP_TAILCALL A B`: `return v_b..v_(a-1), f(at a)(v_1..v_n)`.
+    ///
+    /// The compiler fuses an open `OP_CALL A MULT_RET` with the `OP_RETURN B`
+    /// that follows it. `B` is the return base, the number of active locals,
+    /// so the values between it and the call are the leading return values,
+    /// as in `return x, f()`.
     fn parse_tail_call(&mut self, ip: Ip, stack_offset: u32, return_offset: u32) -> Result<()> {
-        if stack_offset != return_offset {
+        if return_offset > stack_offset {
             return Error::new_parser(format!(
-                "tail-call stack offset {stack_offset} differs from return offset {return_offset}"
+                "tail-call return offset {return_offset} is above its function at {stack_offset}"
             ))
             .into();
         }
+        self.promote_locals_below(return_offset, ip)?;
         let call = self.take_call_operands(ip, stack_offset)?;
-        self.emit_node(
-            ip,
-            Node::Stmt(Stmt::Return(vec![Expr::Call(Box::new(call))])),
-        )
+        let mut values = self.take_return_values(ip, return_offset)?;
+        values.push(Expr::Call(Box::new(call)));
+        self.emit_node(ip, Node::Stmt(Stmt::Return(values)))
     }
 
+    /// `OP_RETURN U`: returns the values from stack offset `U` to the top.
     fn parse_return(&mut self, ip: Ip, stack_offset: u32) -> Result<()> {
+        self.promote_locals_below(stack_offset, ip)?;
+        let values = self.take_return_values(ip, stack_offset)?;
+        self.emit_node(ip, Node::Stmt(Stmt::Return(values)))
+    }
+
+    /// Declare the pending values below stack offset `stack_offset` as
+    /// locals.
+    ///
+    /// `retstat` returns from the number of active locals, so every value
+    /// below the return base is a local, even if its declaration has not
+    /// been seen yet, such as `local x = 1` before `return 2`.
+    fn promote_locals_below(&mut self, stack_offset: u32, ip: Ip) -> Result<()> {
+        match stack_offset.checked_sub(1) {
+            Some(top) if top >= self.local_end => self.promote_stack_locals(top, ip),
+            _ => Ok(()),
+        }
+    }
+
+    /// Take the values from stack offset `stack_offset` to the top as a
+    /// return list.
+    fn take_return_values(&mut self, ip: Ip, stack_offset: u32) -> Result<Vec<Expr>> {
         let mut values = Vec::new();
         if stack_offset < self.local_end {
             for offset in stack_offset..self.local_end {
                 let name = self.local_name(offset, ip)?;
                 values.push(Expr::Access(Ident::new(name)));
             }
-            for value in std::mem::take(&mut self.stack) {
-                values.push(value.into_expr()?);
-            }
+            values.extend(expression_list(std::mem::take(&mut self.stack))?);
         } else {
             let relative = usize::try_from(stack_offset - self.local_end)
                 .map_err(|_| Error::new_parser("return stack offset cannot be represented"))?;
@@ -1005,11 +1044,9 @@ impl<'a> Parser<'a> {
                 ))
                 .into();
             }
-            for value in self.stack.split_off(relative) {
-                values.push(value.into_expr()?);
-            }
+            values.extend(expression_list(self.stack.split_off(relative))?);
         }
-        self.emit_node(ip, Node::Stmt(Stmt::Return(values)))
+        Ok(values)
     }
 }
 
@@ -1197,8 +1234,43 @@ impl StackValue {
                 self.origin
             ))
             .into(),
+            Slot::OpenCall(_) => Error::new_parser(format!(
+                "call at ip{} keeps all of its results, but its value is used \
+                 where only the last value of an argument or return list may be",
+                self.origin
+            ))
+            .into(),
         }
     }
+}
+
+/// Convert the values of an argument or return list, bottom value first,
+/// into expressions.
+///
+/// Only the last value may be an open call ([`Slot::OpenCall`]), which
+/// passes on all of its results. A call written last in such a list always
+/// compiles to an open call, so a call truncated to one result
+/// (`OP_CALL A 1`) cannot be last: Lua 4.0 has no syntax for it, because
+/// parentheses do not truncate results as they do in Lua 5.
+fn expression_list(values: impl IntoIterator<Item = StackValue>) -> Result<Vec<Expr>> {
+    let mut values = values.into_iter().peekable();
+    let mut exprs = Vec::new();
+    while let Some(value) = values.next() {
+        let last = values.peek().is_none();
+        match value.slot {
+            Slot::OpenCall(call) if last => exprs.push(Expr::Call(call)),
+            Slot::Expr(Expr::Call(_)) if last => {
+                return Error::new_parser(format!(
+                    "call at ip{} returns one value but ends an argument or return list, \
+                     which has no Lua 4.0 source form",
+                    value.origin
+                ))
+                .into()
+            }
+            _ => exprs.push(value.into_expr()?),
+        }
+    }
+    Ok(exprs)
 }
 
 impl TableBuilder {

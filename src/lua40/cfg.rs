@@ -361,8 +361,12 @@ fn branch_of(op: &Op) -> Option<(i32, Branch)> {
 /// inside an expression, at absolute stack depth `depth`.
 ///
 /// Returns `None` for instructions that end a statement or transfer control
-/// (assignments, `OP_POP`, call statements, returns, jumps) and for calls
-/// whose result count is open (`MULT_RET`), whose effect is not static.
+/// (assignments, `OP_POP`, call statements, returns, jumps).
+///
+/// A call that keeps all of its results (`MULT_RET`) counts as pushing one
+/// value. The compiler emits it only as the last argument of another call,
+/// which consumes every value above its function's absolute offset, so the
+/// depth after that call is the same however many results there were.
 pub(super) fn expression_effect(op: &Op, depth: u32) -> Option<(u32, u32)> {
     Some(match *op {
         Op::PushNil { count } => (0, count),
@@ -389,9 +393,10 @@ pub(super) fn expression_effect(op: &Op, depth: u32) -> Option<(u32, u32)> {
         Op::Call {
             stack_offset,
             results,
-        } if results != 0 && results != MULT_RET && stack_offset < depth => {
-            (depth - stack_offset, results)
-        }
+        } if results != 0 && stack_offset < depth => (
+            depth - stack_offset,
+            if results == MULT_RET { 1 } else { results },
+        ),
         _ => return None,
     })
 }

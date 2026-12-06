@@ -28,6 +28,8 @@
 
 mod ast;
 mod branch;
+#[cfg(test)]
+mod call_tests;
 mod cfg;
 #[cfg(test)]
 mod control_flow_tests;

@@ -33,10 +33,9 @@ const MISMATCHES_SHOWN: usize = 10;
 
 /// Lua sources whose compiled main chunks must survive a round trip.
 ///
-/// They cover each construct the decompiler reconstructs. Calls with open
-/// result counts are left out until they are supported (task 4 of
-/// `IMPLEMENTATION_PLAN.md`).
-const FIXTURES: [&str; 23] = [
+/// They cover each construct the decompiler reconstructs. Multiple
+/// assignment is left out until it is supported.
+const FIXTURES: [&str; 26] = [
     // Statements and expressions.
     "x = 1 y = -2.5 z = \"text\\n\" w = nil",
     "x = (a + 1) * b / c ^ 2 - -d",
@@ -65,6 +64,10 @@ const FIXTURES: [&str; 23] = [
     // Upvalues, and generated names that must not capture globals.
     "local x = 1 function f(a) return %x + %y + a end",
     "local a = 1 function f(b) local c = b return %a + c + d end e = a",
+    // Calls that keep all of their results.
+    "f(a, g(b)) x = h(g()) o:m(g(), k(1, l())) if f(g()) then h() end",
+    "function r(x) return x, g(x) end function s(...) return h(unpack(arg)) end",
+    "local x = 1 return x, f(x, g())",
 ];
 
 /// The reference compiler, `luac` 4.0, built by the `luac40` crate.
