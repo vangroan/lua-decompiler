@@ -48,6 +48,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut scribe = lua40::Scribe::new();
     let mut buf = String::new();
     scribe.fmt_syntax(&mut buf, &syntax)?;
-    println!("output:\n{buf}");
+    println!("{buf}");
     Ok(())
 }
