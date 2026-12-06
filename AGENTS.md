@@ -30,10 +30,16 @@ control-flow offsets are part of the implementation contract.
   expression stack effects of one prototype.
 - `src/lua40/branch.rs` - static discovery of condition and short-circuit
   jump clusters, reduced to boolean trees.
-- `src/lua40/parser.rs` - bytecode-to-AST parser, VM-stack reconstruction, and
-  structured control flow.
+- `src/lua40/parser.rs` - bytecode-to-AST parser, VM-stack reconstruction,
+  structured control flow, nested functions, and local naming.
 - `src/lua40/scribe.rs` - AST-to-Lua source formatter.
 - `src/lua40/control_flow_tests.rs` - end-to-end control-flow fixtures.
+- `src/lua40/call_tests.rs` - end-to-end fixtures for calls that keep all
+  their results (`MULT_RET`), tail calls, and return lists.
+- `src/lua40/function_tests.rs` - end-to-end fixtures for nested functions,
+  upvalues, parameters, varargs, and local names.
+- `src/lua40/round_trip_tests.rs` - ignored tests that recompile decompiled
+  source with `luac40` and compare bytecode.
 - `src/bin/luad.rs` - `luad` command-line entry point.
 - `tools/luac40/` - workspace member that builds the reference Lua 4.0 compiler
   (`luac`) from `vendor/lua40` with the `cc` crate. It needs a C compiler, so it
@@ -335,10 +341,18 @@ failure instead of masking it. Do not change unrelated code to make a broken
 baseline green.
 
 To check that decompiled source compiles back to the original bytecode, build
-the reference compiler and compare instruction listings:
+the reference compiler and run the ignored round-trip tests:
 
 ```powershell
 cargo build -p luac40 --release
+cargo test -- --ignored round_trip
+```
+
+`round_trip_fixtures` needs only the compiler. `round_trip_corpus` also needs
+the local `data/aquanox` scripts. Set `LUAC40` to use a compiler from another
+path. For a single file, compare listings by hand:
+
+```powershell
 target/release/luac40 -s -o recompiled.out decompiled.lua
 cargo run --bin luad -- --disassemble recompiled.out
 ```
