@@ -1,0 +1,560 @@
+//! Round-trip tests against the reference Lua 4.0 compiler.
+//!
+//! A round trip decompiles a function, compiles the decompiled source with
+//! the reference compiler, and checks that the result has the same
+//! instructions and constant tables as the original. Equal bytecode shows
+//! that the source keeps the original's behavior, which a decompile that
+//! merely succeeds does not.
+//!
+//! The tests are ignored by default because they need tools that a plain
+//! `cargo test` does not build or have:
+//!
+//! ```text
+//! cargo build -p luac40 --release
+//! cargo test -- --ignored round_trip
+//! ```
+//!
+//! The compiler is `target/{release,debug}/luac40`, or the path in the
+//! `LUAC40` environment variable. The corpus test also needs the local game
+//! scripts under `data/aquanox`, which are not committed.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use super::decoder::{Decoder, Proto};
+use super::{Parser, Scribe};
+
+/// Mismatches printed in full before a test fails.
+const MISMATCHES_SHOWN: usize = 10;
+
+/// Lua sources whose compiled main chunks must survive a round trip.
+///
+/// They cover each construct the decompiler reconstructs. Calls with open
+/// result counts are left out until they are supported (task 4 of
+/// `IMPLEMENTATION_PLAN.md`).
+const FIXTURES: [&str; 23] = [
+    // Statements and expressions.
+    "x = 1 y = -2.5 z = \"text\\n\" w = nil",
+    "x = (a + 1) * b / c ^ 2 - -d",
+    "local a = 1 local b = a + 2 print(a, b)",
+    "t = {1, 2, 3; x = 4, [\"y z\"] = 5} t.a.b = t[1] obj:method(t.x, 2)",
+    "s = a .. b",
+    // Conditions.
+    "if a then x = 1 elseif b then x = 2 else x = 3 end",
+    "if a then if b then x = 1 end else x = 2 end",
+    "if a and b or c then x = 1 end if not a then x = 2 end",
+    "if a == 1 or a ~= b and a < c then f() end if a <= 1 and a > 2 or a >= 3 then g() end",
+    "x = a and b y = a or b z = a < b w = not a or not b",
+    // Loops.
+    "while a < 10 do a = a + 1 end",
+    "while 1 do if a then break end a = a + 1 end",
+    "while a do if b then x = 1 end end",
+    "while a do local t = b if t then break end end",
+    "repeat a = a + 1 until a > 10",
+    "for i = 1, 10 do f(i) end for i = 10, 1, -1 do f(i) end for k, v in t do f(k, v) end",
+    // Functions, parameters and varargs.
+    "function f(a, b) return a + b end function g() end",
+    "function t.f(x) return x end function t:m(y) return self.v + y end",
+    "function v(a, ...) return arg end function w(...) local n = arg.n return n end",
+    "local f = function(x) return x * 2 end g(f, function() h() end)",
+    "t = {1, function() end; x = function(a) return a end}",
+    // Upvalues, and generated names that must not capture globals.
+    "local x = 1 function f(a) return %x + %y + a end",
+    "local a = 1 function f(b) local c = b return %a + c + d end e = a",
+];
+
+/// The reference compiler, `luac` 4.0, built by the `luac40` crate.
+struct Luac {
+    program: PathBuf,
+    /// Directory for compiled output, removed when the compiler is dropped.
+    scratch: PathBuf,
+}
+
+impl Luac {
+    /// Find the compiler, or panic with instructions to build it.
+    fn locate() -> Luac {
+        let program = std::env::var_os("LUAC40").map(PathBuf::from).or_else(|| {
+            let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+            let file = format!("luac40{}", std::env::consts::EXE_SUFFIX);
+            ["release", "debug"]
+                .iter()
+                .map(|profile| target.join(profile).join(&file))
+                .find(|path| path.is_file())
+        });
+        let Some(program) = program.filter(|path| path.is_file()) else {
+            panic!(
+                "the reference compiler is missing: run `cargo build -p luac40 --release` \
+                 or set LUAC40 to its path"
+            );
+        };
+        static NEXT_SCRATCH: AtomicUsize = AtomicUsize::new(0);
+        let scratch = std::env::temp_dir().join(format!(
+            "lua-decompiler-round-trip-{}-{}",
+            std::process::id(),
+            NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&scratch).expect("scratch directory should be creatable");
+        Luac { program, scratch }
+    }
+
+    /// Compile Lua source into a chunk, with or without debug information.
+    fn compile(&self, source: &str, strip: bool) -> Result<Vec<u8>, String> {
+        let output = self.scratch.join("out.luac");
+        let mut command = Command::new(&self.program);
+        if strip {
+            command.arg("-s");
+        }
+        // `-` reads the source from standard input.
+        let mut child = command
+            .arg("-o")
+            .arg(&output)
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("cannot run {}: {error}", self.program.display()))?;
+        child
+            .stdin
+            .take()
+            .expect("stdin is piped")
+            .write_all(source.as_bytes())
+            .map_err(|error| format!("cannot write source to luac: {error}"))?;
+        let result = child
+            .wait_with_output()
+            .map_err(|error| format!("luac did not finish: {error}"))?;
+        if !result.status.success() {
+            return Err(String::from_utf8_lossy(&result.stderr).trim().to_owned());
+        }
+        fs::read(&output).map_err(|error| format!("cannot read compiled chunk: {error}"))
+    }
+}
+
+impl Drop for Luac {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.scratch);
+    }
+}
+
+/// The parts of a function that decompiled source must reproduce, including
+/// its nested functions.
+///
+/// Debug information (names, lines, source) is left out: it does not change
+/// behavior, and stripped chunks have none.
+#[derive(Debug, PartialEq)]
+struct Bytecode {
+    num_params: u32,
+    is_vararg: bool,
+    max_stack: u32,
+    ops: Vec<String>,
+    strings: Vec<String>,
+    /// Number constants as bit patterns, so that equality is exact.
+    numbers: Vec<u64>,
+    protos: Vec<Bytecode>,
+}
+
+impl Bytecode {
+    fn of(proto: &Proto) -> Bytecode {
+        Bytecode {
+            num_params: proto.num_params,
+            is_vararg: proto.is_vararg,
+            max_stack: proto.max_stack,
+            ops: proto.ops.iter().map(ToString::to_string).collect(),
+            strings: proto.constants.strings.to_vec(),
+            numbers: proto
+                .constants
+                .numbers
+                .iter()
+                .map(|n| n.to_bits())
+                .collect(),
+            protos: proto.constants.protos.iter().map(Bytecode::of).collect(),
+        }
+    }
+
+    /// Describe how `recompiled` differs from `self`, the original, at the
+    /// first function of the tree that differs.
+    fn describe_difference(&self, recompiled: &Bytecode) -> String {
+        let mut text = String::new();
+        self.describe_first_difference(recompiled, "function", &mut text);
+        text
+    }
+
+    /// Describe the first difference in the function trees of `self` and
+    /// `recompiled`, the function at `path` itself first.
+    fn describe_first_difference(&self, recompiled: &Bytecode, path: &str, text: &mut String) {
+        let own_differs = (
+            self.num_params,
+            self.is_vararg,
+            self.max_stack,
+            &self.ops,
+            &self.strings,
+            &self.numbers,
+            self.protos.len(),
+        ) != (
+            recompiled.num_params,
+            recompiled.is_vararg,
+            recompiled.max_stack,
+            &recompiled.ops,
+            &recompiled.strings,
+            &recompiled.numbers,
+            recompiled.protos.len(),
+        );
+        if !own_differs {
+            for (index, (original, other)) in self.protos.iter().zip(&recompiled.protos).enumerate()
+            {
+                if original != other {
+                    let path = format!("{path}.kproto[{index}]");
+                    original.describe_first_difference(other, &path, text);
+                    return;
+                }
+            }
+            return;
+        }
+        let _ = writeln!(text, "{path}:");
+        if (self.num_params, self.is_vararg, self.max_stack)
+            != (
+                recompiled.num_params,
+                recompiled.is_vararg,
+                recompiled.max_stack,
+            )
+        {
+            let _ = writeln!(
+                text,
+                "params/vararg/max stack: {}/{}/{} -> {}/{}/{}",
+                self.num_params,
+                self.is_vararg,
+                self.max_stack,
+                recompiled.num_params,
+                recompiled.is_vararg,
+                recompiled.max_stack
+            );
+        }
+        if self.protos.len() != recompiled.protos.len() {
+            let _ = writeln!(
+                text,
+                "nested functions: {} -> {}",
+                self.protos.len(),
+                recompiled.protos.len()
+            );
+        }
+        if self.strings != recompiled.strings {
+            let _ = writeln!(
+                text,
+                "strings: {:?} -> {:?}",
+                self.strings, recompiled.strings
+            );
+        }
+        if self.numbers != recompiled.numbers {
+            let _ = writeln!(text, "number constants differ");
+        }
+        let _ = writeln!(text, "      {:<32} recompiled", "original");
+        for index in 0..self.ops.len().max(recompiled.ops.len()) {
+            let original = self.ops.get(index).map_or("", String::as_str);
+            let other = recompiled.ops.get(index).map_or("", String::as_str);
+            let marker = if original == other { ' ' } else { '*' };
+            let _ = writeln!(text, "{marker}{index:4} {original:<32} {other}");
+        }
+    }
+}
+
+fn decode(chunk: &[u8]) -> Proto {
+    Decoder::new(chunk)
+        .decode()
+        .unwrap_or_else(|error| panic!("reference compiler output should decode: {error}"))
+}
+
+/// Decompiled function, with its nested functions.
+struct Decompiled {
+    /// Source of the function body.
+    body: String,
+    /// Parameter list as written in a function header, such as `a, b, ...`.
+    params: String,
+}
+
+fn decompile(proto: &Proto) -> Result<Decompiled, String> {
+    let syntax = Parser::new(proto)
+        .parse()
+        .map_err(|error| error.to_string())?;
+    let mut body = String::new();
+    Scribe::new()
+        .fmt_syntax(&mut body, &syntax)
+        .map_err(|error| error.to_string())?;
+    let mut params: Vec<String> = syntax.params.iter().map(ToString::to_string).collect();
+    if syntax.is_vararg {
+        params.push("...".to_owned());
+    }
+    Ok(Decompiled {
+        body,
+        params: params.join(", "),
+    })
+}
+
+/// Wrap a decompiled function body in a function statement named `name`.
+fn wrap_function(decompiled: &Decompiled, name: &str) -> String {
+    format!(
+        "function {name}({})\n{}end\n",
+        decompiled.params, decompiled.body
+    )
+}
+
+/// Function that failed its round trip.
+struct Mismatch {
+    location: String,
+    source: String,
+    reason: String,
+}
+
+/// Fail with a report of the mismatches, if there are any.
+fn assert_no_mismatches(mismatches: &[Mismatch], checked: usize) {
+    if mismatches.is_empty() {
+        return;
+    }
+    let mut report = String::new();
+    for mismatch in mismatches.iter().take(MISMATCHES_SHOWN) {
+        let _ = writeln!(
+            report,
+            "--- {}\n{}\n{}",
+            mismatch.location, mismatch.source, mismatch.reason
+        );
+    }
+    panic!(
+        "{report}{} of {checked} function trees do not compile back to their original bytecode \
+         (the first {} are shown)",
+        mismatches.len(),
+        mismatches.len().min(MISMATCHES_SHOWN)
+    );
+}
+
+#[test]
+#[ignore = "needs the luac40 compiler: cargo build -p luac40 --release"]
+fn round_trip_fixtures() {
+    let luac = Luac::locate();
+    let mut mismatches = Vec::new();
+    let mut checked = 0;
+    for fixture in FIXTURES {
+        // With debug information the decompiler uses the original local
+        // names; without it, generated ones.
+        for strip in [false, true] {
+            let location = format!("{fixture:?} (stripped: {strip})");
+            let original = decode(
+                &luac
+                    .compile(fixture, strip)
+                    .unwrap_or_else(|error| panic!("fixture {fixture:?} should compile: {error}")),
+            );
+            checked += 1;
+            let source = match decompile(&original) {
+                Ok(decompiled) => decompiled.body,
+                Err(error) => {
+                    mismatches.push(Mismatch {
+                        location,
+                        source: fixture.to_owned(),
+                        reason: format!("does not decompile: {error}"),
+                    });
+                    continue;
+                }
+            };
+            let reason = match luac.compile(&source, strip) {
+                Err(error) => format!("does not compile: {error}"),
+                Ok(chunk) => {
+                    let expected = Bytecode::of(&original);
+                    let actual = Bytecode::of(&decode(&chunk));
+                    if expected == actual {
+                        continue;
+                    }
+                    expected.describe_difference(&actual)
+                }
+            };
+            mismatches.push(Mismatch {
+                location,
+                source,
+                reason,
+            });
+        }
+    }
+    assert_no_mismatches(&mismatches, checked);
+}
+
+/// Function of the corpus that the decompiler can reconstruct on its own,
+/// together with its nested functions.
+struct Candidate<'p> {
+    location: String,
+    proto: &'p Proto,
+    decompiled: Decompiled,
+}
+
+/// Count the functions in the tree rooted at `proto`.
+fn function_count(proto: &Proto) -> usize {
+    1 + proto
+        .constants
+        .protos
+        .iter()
+        .map(function_count)
+        .sum::<usize>()
+}
+
+/// Collect the largest function trees under `proto` that decompile, and
+/// count the functions that do not.
+///
+/// A function that decompiles is checked with all its nested functions,
+/// which are decompiled as part of it. One that does not is skipped, and
+/// its nested functions are tried on their own; those that read upvalues
+/// then fail too, because they can only be decompiled within the function
+/// that creates them.
+fn collect_candidates<'p>(
+    proto: &'p Proto,
+    location: String,
+    candidates: &mut Vec<Candidate<'p>>,
+    skipped: &mut usize,
+) {
+    if let Ok(decompiled) = decompile(proto) {
+        candidates.push(Candidate {
+            location,
+            proto,
+            decompiled,
+        });
+        return;
+    }
+    *skipped += 1;
+    for (index, nested) in proto.constants.protos.iter().enumerate() {
+        collect_candidates(
+            nested,
+            format!("{location}.kproto[{index}]"),
+            candidates,
+            skipped,
+        );
+    }
+}
+
+/// Compile each candidate wrapped in a function and compare it with its
+/// original, recording failures in `mismatches`.
+///
+/// All candidates of one chunk are compiled together, which is much faster
+/// than one compiler run each. If that fails, they are retried one by one so
+/// that the failure is attributed to the right function.
+fn check_candidates(luac: &Luac, candidates: &[Candidate], mismatches: &mut Vec<Mismatch>) {
+    let wrapped: Vec<String> = candidates
+        .iter()
+        .enumerate()
+        .map(|(index, candidate)| {
+            wrap_function(&candidate.decompiled, &format!("__round_trip_{index}"))
+        })
+        .collect();
+    // Batch output has one nested function per candidate, in order.
+    if let Ok(chunk) = luac.compile(&wrapped.concat(), true) {
+        let main = decode(&chunk);
+        if main.constants.protos.len() == candidates.len() {
+            for ((candidate, compiled), source) in candidates
+                .iter()
+                .zip(main.constants.protos.iter())
+                .zip(&wrapped)
+            {
+                compare(candidate, Ok(compiled), source, mismatches);
+            }
+            return;
+        }
+    }
+    for (candidate, source) in candidates.iter().zip(&wrapped) {
+        match luac.compile(source, true) {
+            Ok(chunk) => {
+                let main = decode(&chunk);
+                match main.constants.protos.first() {
+                    Some(compiled) => compare(candidate, Ok(compiled), source, mismatches),
+                    None => compare(candidate, Err("no function".into()), source, mismatches),
+                }
+            }
+            Err(error) => compare(candidate, Err(error), source, mismatches),
+        }
+    }
+}
+
+fn compare(
+    candidate: &Candidate,
+    compiled: Result<&Proto, String>,
+    source: &str,
+    mismatches: &mut Vec<Mismatch>,
+) {
+    let reason = match compiled {
+        Err(error) => format!("does not compile: {error}"),
+        Ok(compiled) => {
+            let expected = Bytecode::of(candidate.proto);
+            let actual = Bytecode::of(compiled);
+            if expected == actual {
+                return;
+            }
+            expected.describe_difference(&actual)
+        }
+    };
+    mismatches.push(Mismatch {
+        location: candidate.location.clone(),
+        source: source.to_owned(),
+        reason,
+    });
+}
+
+/// Find the compiled chunks (`.sco`) under `root`, in a stable order.
+fn find_chunks(root: &Path) -> Vec<PathBuf> {
+    let mut chunks = Vec::new();
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        let entries = fs::read_dir(&directory)
+            .unwrap_or_else(|error| panic!("cannot list {}: {error}", directory.display()));
+        for entry in entries {
+            let path = entry.expect("directory entry should be readable").path();
+            if path.is_dir() {
+                directories.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "sco") {
+                chunks.push(path);
+            }
+        }
+    }
+    chunks.sort();
+    chunks
+}
+
+#[test]
+#[ignore = "needs the luac40 compiler and the local data/aquanox corpus"]
+fn round_trip_corpus() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/aquanox");
+    assert!(
+        root.is_dir(),
+        "the corpus is missing: put the game scripts under {}",
+        root.display()
+    );
+    let luac = Luac::locate();
+    let mut mismatches = Vec::new();
+    let (mut checked, mut skipped, mut covered, mut total) = (0, 0, 0, 0);
+    for path in find_chunks(&root) {
+        let chunk = fs::read(&path)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+        let main = decode(&chunk);
+        let name = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        let mut candidates = Vec::new();
+        collect_candidates(
+            &main,
+            format!("{name}: main"),
+            &mut candidates,
+            &mut skipped,
+        );
+        checked += candidates.len();
+        covered += candidates
+            .iter()
+            .map(|candidate| function_count(candidate.proto))
+            .sum::<usize>();
+        total += function_count(&main);
+        check_candidates(&luac, &candidates, &mut mismatches);
+    }
+    println!(
+        "round trip: {} of {checked} decompiled function trees match; they hold {covered} \
+         of {total} functions; {skipped} functions do not decompile",
+        checked - mismatches.len()
+    );
+    assert_no_mismatches(&mismatches, checked);
+}

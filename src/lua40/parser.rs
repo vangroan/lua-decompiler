@@ -15,11 +15,42 @@
 //! when the block that contains them is complete. This lets a local
 //! declaration discovered late be placed at the instruction that pushed its
 //! initial value.
+//!
+//! # Nested functions
+//!
+//! `OP_CLOSURE` creates a closure from a nested prototype, which is parsed
+//! by its own parser, recursively, at the point where the closure is made.
+//! Lua 4.0 closures do not share variables with the enclosing function:
+//! an upvalue `%name` is a copy of the value that a local of the immediately
+//! enclosing function, or a global, had when the closure was created. The
+//! enclosing function pushes those values with `OP_GETLOCAL` and
+//! `OP_GETGLOBAL` right before `OP_CLOSURE`, so their names are the names of
+//! the nested function's upvalues.
+//!
+//! # Local names
+//!
+//! Locals are named from the chunk's debug information when it has it, and
+//! are given generated names otherwise. Lua 4.0 resolves names in ways that
+//! a careless choice breaks:
+//!
+//! - A local hides a global of the same name, so a generated name must not
+//!   be the name of a global that the function reads or writes.
+//! - A nested function may not read a global whose name is a local active
+//!   in an enclosing function ("cannot access a variable in outer scope"),
+//!   and `%name` is an error when the nested function itself has a visible
+//!   local `name`.
+//!
+//! Generated names therefore avoid every global name and every debug name of
+//! the chunk, and the names visible in the enclosing functions. Within one
+//! function they are never reused, so each refers to one stack slot only.
+
+use std::collections::HashSet;
+use std::rc::Rc;
 
 use super::ast::{
-    Assign, BinExpr, BinOp, Block, Call, Expr, Field, GenericFor, Ident, IfBlock, Index, Lit,
-    LocalVar, Node, NumericFor, RepeatLoop, Stmt, Syntax, TableCons, UnaryExpr, UnaryOp, Var,
-    WhileLoop,
+    is_lua_name, Assign, BinExpr, BinOp, Block, Call, Expr, Field, FuncName, Function,
+    FunctionStmt, GenericFor, Ident, IfBlock, Index, Lit, LocalVar, Node, NumericFor, RepeatLoop,
+    Stmt, Syntax, TableCons, UnaryExpr, UnaryOp, Var, WhileLoop,
 };
 use super::branch::{self, Atom, BoolTree, Shape, ValueTail};
 use super::cfg::{Branch, Cfg, Ip, Test};
@@ -37,6 +68,17 @@ const ASCII_CHARS: [u8; 26] = *b"abcdefghijklmnopqrstuvwxyz";
 
 pub struct Parser<'a> {
     proto: &'a Proto,
+
+    /// Location of the prototype in the chunk for error messages, such as
+    /// `"source".kproto[2]`.
+    path: String,
+
+    /// Names of the upvalues, indexed by the operand of `OP_PUSHUPVALUE`.
+    /// Empty for the main chunk, which cannot have upvalues.
+    upvalues: Vec<String>,
+
+    /// Names that generated names must avoid in the whole chunk.
+    reserved: Rc<HashSet<String>>,
 
     /// Jump targets and edges of the prototype's instructions.
     cfg: Cfg<'a>,
@@ -148,10 +190,17 @@ struct Local {
     stack_offset: u32,
 }
 
+/// Generator of local names for a function whose chunk has no debug names.
 struct Namer {
     /// Set of characters that can be used to generate names.
     chars: Box<[u8]>,
     count: usize,
+    /// Names that generated names must avoid in the whole chunk: see
+    /// [`reserved_names`].
+    reserved: Rc<HashSet<String>>,
+    /// Names of the locals visible in the enclosing functions where the
+    /// function is created.
+    outer: HashSet<String>,
 }
 
 // ============================================================================
@@ -163,30 +212,65 @@ fn err_stack_underflow() -> Error {
 // ============================================================================
 
 impl<'a> Parser<'a> {
+    /// Create a parser for the main function of a chunk, or for any
+    /// function that does not use upvalues.
+    ///
+    /// Nested functions are parsed along with the function that creates
+    /// them.
     pub fn new(root: &'a Proto) -> Self {
+        Self::nested(
+            root,
+            format!("{:?}", root.source),
+            Vec::new(),
+            Rc::new(reserved_names(root)),
+            HashSet::new(),
+        )
+    }
+
+    /// Create a parser for a function with the given upvalue names, created
+    /// where the names in `outer` are visible locals.
+    fn nested(
+        proto: &'a Proto,
+        path: String,
+        upvalues: Vec<String>,
+        reserved: Rc<HashSet<String>>,
+        outer: HashSet<String>,
+    ) -> Self {
         Self {
-            proto: root,
-            cfg: Cfg::new(&root.ops),
+            proto,
+            path,
+            upvalues,
+            reserved: Rc::clone(&reserved),
+            cfg: Cfg::new(&proto.ops),
             stack: vec![],
-            nodes: (0..root.ops.len()).map(|_| Vec::new()).collect(),
+            nodes: (0..proto.ops.len()).map(|_| Vec::new()).collect(),
             loops: vec![],
             until: None,
-            local_end: root.num_params,
+            local_end: 0,
             locals: vec![],
-            local_namer: Namer::new(&ASCII_CHARS),
+            local_namer: Namer::new(&ASCII_CHARS, reserved, outer),
         }
     }
 
     pub fn parse(&mut self) -> Result<Syntax> {
-        if self.proto.num_params > self.proto.max_stack {
-            return Error::new_parser(format!(
-                "parameter count {} exceeds maximum stack {}",
-                self.proto.num_params, self.proto.max_stack
-            ))
-            .into();
-        }
-        let source = format!("{:?}", self.proto.source);
-        self.cfg.validate().map_err(|error| error.at(&source))?;
+        let Function {
+            params,
+            is_vararg,
+            body,
+        } = self.parse_function()?;
+        Ok(Syntax {
+            root: body,
+            params,
+            is_vararg,
+            debug: (),
+        })
+    }
+
+    /// Parse the whole function: its parameters and body.
+    fn parse_function(&mut self) -> Result<Function> {
+        let path = self.path.clone();
+        self.cfg.validate().map_err(|error| error.at(&path))?;
+        let params = self.bind_parameters().map_err(|error| error.at(&path))?;
 
         // The function body is every instruction before the final `OP_END`.
         let end = self.cfg.end();
@@ -195,10 +279,58 @@ impl<'a> Parser<'a> {
             until_head: None,
         };
         self.parse_statements(Ip(0), scope, None)
-            .map_err(|error| error.at(&source))?;
-        let root = self.collect_block(Ip(0), end);
+            .map_err(|error| error.at(&path))?;
+        // At the end of a function, the locals of its outermost block are
+        // still on the stack: `close_func` emits no `OP_POP` for them. Any
+        // value pending there is therefore a local whose declaration has not
+        // been seen, such as `local x = 1` as the last statement.
+        self.promote_pending_locals(end)
+            .map_err(|error| error.at(self.location(end)))?;
+        let body = self.collect_block(Ip(0), end);
 
-        Ok(Syntax { root, debug: () })
+        Ok(Function {
+            params,
+            is_vararg: self.proto.is_vararg,
+            body,
+        })
+    }
+
+    /// Bind the parameters, and the implicit `arg` local of a vararg
+    /// function, to the bottom stack slots, and return the parameter names.
+    ///
+    /// `code_params` in `lparser.c` makes the fixed parameters the locals
+    /// in slots `0..num_params`, followed by `arg` when the function takes
+    /// `...`.
+    fn bind_parameters(&mut self) -> Result<Vec<Ident>> {
+        let num_params = self.proto.num_params;
+        let frame = num_params
+            .checked_add(u32::from(self.proto.is_vararg))
+            .filter(|&frame| frame <= self.proto.max_stack)
+            .ok_or_else(|| {
+                Error::new_parser(format!(
+                    "{num_params} parameters{} exceed maximum stack {}",
+                    if self.proto.is_vararg { " and arg" } else { "" },
+                    self.proto.max_stack
+                ))
+            })?;
+        let mut params = Vec::new();
+        for stack_offset in 0..num_params {
+            let name = self
+                .debug_local_name(stack_offset, Ip(0))
+                .unwrap_or_else(|| self.local_namer.next());
+            params.push(Ident::new(&name));
+            self.locals.push(Local { name, stack_offset });
+        }
+        if self.proto.is_vararg {
+            // The name is fixed by the language, so it is not taken from
+            // debug information.
+            self.locals.push(Local {
+                name: "arg".to_owned(),
+                stack_offset: num_params,
+            });
+        }
+        self.local_end = frame;
+        Ok(params)
     }
 }
 
@@ -206,7 +338,7 @@ impl<'a> Parser<'a> {
 impl<'a> Parser<'a> {
     /// Format the location of an instruction for error messages.
     fn location(&self, ip: Ip) -> String {
-        format!("{:?}@ip{ip}", self.proto.source)
+        format!("{}@ip{ip}", self.path)
     }
 
     /// Parse the statements of a block, from `start` to `scope.end`.
@@ -306,6 +438,11 @@ impl<'a> Parser<'a> {
             Op::PushString { string_id } => self.parse_push_string(ip, *string_id),
             Op::PushNum { number_id } => self.parse_push_number(ip, *number_id, false),
             Op::PushNegNum { number_id } => self.parse_push_number(ip, *number_id, true),
+            Op::PushUpvalue { upvalue } => self.parse_push_upvalue(ip, *upvalue),
+            Op::Closure {
+                prototype_id,
+                upvalue_count,
+            } => self.parse_closure(ip, *prototype_id, *upvalue_count),
             Op::GetLocal { stack_offset } => self.parse_get_local(ip, *stack_offset),
             Op::GetGlobal { string_id } => self.parse_get_global(ip, *string_id),
             Op::SetLocal { stack_offset } => self.parse_set_local(ip, *stack_offset),
@@ -427,6 +564,13 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// Name of the local in `stack_offset` at `ip` from the chunk's debug
+    /// information, if it has any.
+    ///
+    /// The debug locals active at `ip` are in stack order, because the
+    /// compiler registers each local as it allocates its slot. A debug name
+    /// that is not a valid Lua name, such as the hidden `(limit)` of a `for`
+    /// loop, is not returned: it cannot be written in source.
     fn debug_local_name(&self, stack_offset: u32, ip: Ip) -> Option<String> {
         let index = usize::try_from(stack_offset).ok()?;
         self.proto
@@ -435,6 +579,7 @@ impl<'a> Parser<'a> {
             .filter(|local| local.startpc <= ip.0 && ip.0 < local.endpc)
             .nth(index)
             .map(|local| local.varname.clone())
+            .filter(|name| is_lua_name(name))
     }
 
     fn local_name(&mut self, stack_offset: u32, ip: Ip) -> Result<String> {
@@ -448,11 +593,6 @@ impl<'a> Parser<'a> {
         if stack_offset >= self.local_end {
             return Error::new_parser(format!("local stack offset {stack_offset} is not active"))
                 .into();
-        }
-        if stack_offset < self.proto.num_params {
-            return Ok(self
-                .debug_local_name(stack_offset, ip)
-                .unwrap_or_else(|| format!("arg{stack_offset}")));
         }
 
         let name = self
@@ -609,13 +749,7 @@ impl<'a> Parser<'a> {
             self.declare_local(stack_offset, ip, rhs)?;
         } else {
             let name = self.local_name(stack_offset, ip)?;
-            self.emit_node(
-                ip,
-                Node::Stmt(Stmt::Assign(Box::new(Assign {
-                    target: Var::Name(Ident::new(name)),
-                    rhs,
-                }))),
-            )?;
+            self.emit_node(ip, Node::Stmt(assignment(Var::Name(Ident::new(name)), rhs)))?;
         }
         Ok(())
     }
@@ -623,13 +757,79 @@ impl<'a> Parser<'a> {
     fn parse_set_global(&mut self, ip: Ip, string_id: u32) -> Result<()> {
         let name = self.string_constant(string_id)?;
         let rhs = self.pop_expr()?;
-        self.emit_node(
-            ip,
-            Node::Stmt(Stmt::Assign(Box::new(Assign {
-                target: Var::Name(Ident::new(name)),
-                rhs,
-            }))),
+        self.emit_node(ip, Node::Stmt(assignment(Var::Name(Ident::new(name)), rhs)))
+    }
+
+    /// `OP_PUSHUPVALUE U`: `- -> Upvalue[u]`, written `%name`.
+    fn parse_push_upvalue(&mut self, ip: Ip, upvalue: u32) -> Result<()> {
+        let name = usize::try_from(upvalue)
+            .ok()
+            .and_then(|index| self.upvalues.get(index))
+            .ok_or_else(|| {
+                Error::new_parser(if self.upvalues.is_empty() {
+                    format!("upvalue {upvalue} is read by a function without upvalues")
+                } else {
+                    format!(
+                        "upvalue {upvalue} is out of range: the closure captures {}",
+                        self.upvalues.len()
+                    )
+                })
+            })?;
+        let expr = Expr::Upvalue(Ident::new(name));
+        self.push_expr(ip, expr)
+    }
+
+    /// `OP_CLOSURE A B`: `v_1..v_B -> closure(KPROTO[a], v_1..v_B)`.
+    ///
+    /// The `B` values become the nested function's upvalues. `pushclosure`
+    /// in `lparser.c` pushes each with `OP_GETLOCAL` or `OP_GETGLOBAL`, so
+    /// each must be a variable read; its name is the upvalue's name. The
+    /// nested function is parsed here, where the names of its enclosing
+    /// locals are known.
+    fn parse_closure(&mut self, ip: Ip, prototype_id: u32, upvalue_count: u32) -> Result<()> {
+        let proto: &'a Proto = self.proto;
+        let nested = usize::try_from(prototype_id)
+            .ok()
+            .and_then(|index| proto.constants.protos.get(index))
+            .ok_or_else(|| Error::new_parser(format!("prototype {prototype_id} is missing")))?;
+        let count = usize::try_from(upvalue_count)
+            .map_err(|_| Error::new_parser("closure upvalue count cannot be represented"))?;
+        if count > self.stack.len() {
+            return Err(err_stack_underflow());
+        }
+
+        let captured = self.stack.split_off(self.stack.len() - count);
+        let mut upvalues = Vec::with_capacity(count);
+        for (index, value) in captured.into_iter().enumerate() {
+            let read_by = self.cfg.op(value.origin);
+            match value.slot {
+                Slot::Expr(Expr::Access(name))
+                    if matches!(read_by, Some(Op::GetLocal { .. } | Op::GetGlobal { .. })) =>
+                {
+                    upvalues.push(name.as_str().to_owned());
+                }
+                _ => {
+                    return Error::new_parser(format!(
+                        "upvalue {index} of the closure, pushed at ip{}, is not a local or \
+                         global variable",
+                        value.origin
+                    ))
+                    .into()
+                }
+            }
+        }
+
+        let mut outer = self.local_namer.outer.clone();
+        outer.extend(self.locals.iter().map(|local| local.name.clone()));
+        let function = Parser::nested(
+            nested,
+            format!("{}.kproto[{prototype_id}]", self.path),
+            upvalues,
+            Rc::clone(&self.reserved),
+            outer,
         )
+        .parse_function()?;
+        self.push_expr(ip, Expr::Function(Box::new(function)))
     }
 
     fn parse_pop(&mut self, ip: Ip, count: u32) -> Result<()> {
@@ -905,10 +1105,7 @@ impl<'a> Parser<'a> {
         };
         self.emit_node(
             ip,
-            Node::Stmt(Stmt::Assign(Box::new(Assign {
-                target: Var::Index(Box::new(Index { table, key })),
-                rhs,
-            }))),
+            Node::Stmt(assignment(Var::Index(Box::new(Index { table, key })), rhs)),
         )?;
         match pop_count - 3 {
             0 => Ok(()),
@@ -1649,15 +1846,92 @@ fn build_tree(tree: &BoolTree, atoms: Vec<Expr>, tail: Option<Expr>) -> Result<E
     build(tree, &mut atoms, &mut tail)
 }
 
+/// Build the statement that assigns `rhs` to `target`.
+///
+/// A function assigned to a name, or to a field `name.key` whose key is a
+/// name, becomes a function statement; `funcstat` in `lparser.c` compiles
+/// `function name()` exactly as `name = function() end`. When the first
+/// parameter of a function stored in a field is named `self`, it becomes a
+/// method definition `function name:key()`, which declares that parameter
+/// implicitly. A stripped chunk never names a parameter `self`, because
+/// generated names avoid it.
+fn assignment(target: Var, rhs: Expr) -> Stmt {
+    let Expr::Function(mut func) = rhs else {
+        return Stmt::Assign(Box::new(Assign { target, rhs }));
+    };
+    let name = match target {
+        Var::Name(name) => FuncName::Name(name),
+        Var::Index(index) => match *index {
+            Index {
+                table: Expr::Access(table),
+                key: Expr::Literal(Lit::Str(key)),
+            } if is_lua_name(&key) => {
+                let key = Ident::new(key);
+                if func
+                    .params
+                    .first()
+                    .is_some_and(|param| param.as_str() == "self")
+                {
+                    func.params.remove(0);
+                    FuncName::Method { table, key }
+                } else {
+                    FuncName::Field { table, key }
+                }
+            }
+            index => {
+                return Stmt::Assign(Box::new(Assign {
+                    target: Var::Index(Box::new(index)),
+                    rhs: Expr::Function(func),
+                }))
+            }
+        },
+    };
+    Stmt::Function(Box::new(FunctionStmt { name, func: *func }))
+}
+
+/// Collect the names that generated local names must avoid in a chunk:
+/// every global that a function of the chunk reads or writes, every debug
+/// local name, and `arg` and `self`, which the language gives fixed
+/// meanings in function headers.
+fn reserved_names(root: &Proto) -> HashSet<String> {
+    let mut names: HashSet<String> = ["arg", "self"].map(str::to_owned).into();
+    let mut pending = vec![root];
+    while let Some(proto) = pending.pop() {
+        for op in &proto.ops {
+            if let Op::GetGlobal { string_id } | Op::SetGlobal { string_id } = op {
+                let global = usize::try_from(*string_id)
+                    .ok()
+                    .and_then(|index| proto.constants.strings.get(index));
+                names.extend(global.cloned());
+            }
+        }
+        names.extend(proto.locals.iter().map(|local| local.varname.clone()));
+        pending.extend(proto.constants.protos.iter());
+    }
+    names
+}
+
 impl Namer {
-    fn new(char_set: &[u8]) -> Self {
+    fn new(char_set: &[u8], reserved: Rc<HashSet<String>>, outer: HashSet<String>) -> Self {
         Self {
             chars: char_set.into(),
             count: 0,
+            reserved,
+            outer,
         }
     }
 
+    /// Generate the next name that is a valid Lua name and not reserved.
     fn next(&mut self) -> String {
+        loop {
+            let name = self.next_candidate();
+            if is_lua_name(&name) && !self.reserved.contains(&name) && !self.outer.contains(&name) {
+                return name;
+            }
+        }
+    }
+
+    fn next_candidate(&mut self) -> String {
         // Determine the length of the name to generate,
         // depending on whether we've wrapped the available character set.
         let len = self.count / self.chars.len();

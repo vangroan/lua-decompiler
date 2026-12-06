@@ -2,36 +2,11 @@
 use std::fmt::Write as FmtWrite;
 
 use super::ast::{
-    Assign, BinExpr, BinOp, Block, Call, Expr, Field, GenericFor, Ident, IfBlock, Index, Lit,
-    LocalVar, Node, NumericFor, RepeatLoop, Stmt, Syntax, TableCons, UnaryExpr, UnaryOp, Var,
-    WhileLoop,
+    is_lua_name, Assign, BinExpr, BinOp, Block, Call, Expr, Field, FuncName, Function,
+    FunctionStmt, GenericFor, Ident, IfBlock, Index, Lit, LocalVar, Node, NumericFor, RepeatLoop,
+    Stmt, Syntax, TableCons, UnaryExpr, UnaryOp, Var, WhileLoop,
 };
 use crate::errors::{Error, Result};
-
-/// Reserved words of Lua 4.0, which cannot be used as names.
-///
-/// Taken from `token2string` in the reference `llex.c`. Lua 4.0 has no `in`,
-/// `true` or `false` keywords.
-const RESERVED_WORDS: [&str; 18] = [
-    "and", "break", "do", "else", "elseif", "end", "for", "function", "if", "local", "nil", "not",
-    "or", "repeat", "return", "then", "until", "while",
-];
-
-/// Check whether a string can be written as a bare Lua 4.0 name.
-///
-/// Such strings can use the `t.name` and `{name = v}` sugar instead of
-/// `t["name"]` and `{["name"] = v}`. The reference lexer accepts
-/// locale-dependent letters; only ASCII is accepted here so the output does
-/// not depend on the locale it is compiled under.
-fn is_lua_name(text: &str) -> bool {
-    let mut chars = text.chars();
-    let starts_name = chars
-        .next()
-        .is_some_and(|first| first == '_' || first.is_ascii_alphabetic());
-    starts_name
-        && chars.all(|rest| rest == '_' || rest.is_ascii_alphanumeric())
-        && !RESERVED_WORDS.contains(&text)
-}
 
 /// Return the key as a name when it can be written with name sugar.
 fn key_as_name(key: &Expr) -> Option<&str> {
@@ -114,7 +89,70 @@ impl Scribe {
                 writeln!(f, "break")?;
                 Ok(())
             }
+            Stmt::Function(function_stmt) => self.fmt_function_stmt(f, function_stmt),
         }
+    }
+
+    /// Format a function definition statement, `function name(...) ... end`.
+    fn fmt_function_stmt(
+        &mut self,
+        f: &mut impl FmtWrite,
+        function_stmt: &FunctionStmt,
+    ) -> Result<()> {
+        write!(f, "function ")?;
+        let (base, separator, key) = match &function_stmt.name {
+            FuncName::Name(name) => (name, "", None),
+            FuncName::Field { table, key } => (table, ".", Some(key)),
+            FuncName::Method { table, key } => (table, ":", Some(key)),
+        };
+        for name in std::iter::once(base).chain(key) {
+            if !is_lua_name(name.as_str()) {
+                return Error::new_parser(format!(
+                    "function name {:?} is not a valid Lua name",
+                    name.as_str()
+                ))
+                .into();
+            }
+        }
+        write!(f, "{base}")?;
+        if let Some(key) = key {
+            write!(f, "{separator}{key}")?;
+        }
+        self.fmt_function_body(f, &function_stmt.func)?;
+        writeln!(f)?;
+        Ok(())
+    }
+
+    /// Format a function expression, `function(...) ... end`.
+    ///
+    /// The body is indented one level deeper than the line the expression
+    /// starts on, and the closing `end` lines up with that line; no newline
+    /// follows it.
+    fn fmt_function_expr(&mut self, f: &mut impl FmtWrite, function: &Function) -> Result<()> {
+        write!(f, "function")?;
+        self.fmt_function_body(f, function)
+    }
+
+    /// Format a parameter list, body and closing `end` of a function.
+    fn fmt_function_body(&mut self, f: &mut impl FmtWrite, function: &Function) -> Result<()> {
+        write!(f, "(")?;
+        for (index, param) in function.params.iter().enumerate() {
+            if index != 0 {
+                write!(f, ", ")?;
+            }
+            write!(f, "{param}")?;
+        }
+        if function.is_vararg {
+            if !function.params.is_empty() {
+                write!(f, ", ")?;
+            }
+            write!(f, "...")?;
+        }
+        writeln!(f, ")")?;
+        self.with_indent(|scribe| scribe.fmt_block(f, &function.body))?;
+        self.fmt_indent(f)?;
+        write!(f, "end")?;
+        Ok(())
     }
 
     fn fmt_local_var(&mut self, f: &mut impl FmtWrite, local_var: &LocalVar) -> Result<()> {
@@ -134,6 +172,11 @@ impl Scribe {
             Expr::Call(call) => self.fmt_call(f, call),
             Expr::Index(index) => self.fmt_index(f, index),
             Expr::Table(table) => self.fmt_table(f, table),
+            Expr::Function(function) => self.fmt_function_expr(f, function),
+            Expr::Upvalue(name) => {
+                write!(f, "%{name}")?;
+                Ok(())
+            }
         }
     }
 
@@ -145,13 +188,17 @@ impl Scribe {
     /// expressions have no valid source form here.
     fn fmt_prefix_expr(&mut self, f: &mut impl FmtWrite, expr: &Expr) -> Result<()> {
         match expr {
-            Expr::Access(_) | Expr::Call(_) | Expr::Index(_) => self.fmt_expr(f, expr),
-            Expr::Literal(_) | Expr::Unary(_) | Expr::Binary(_) | Expr::Table(_) => {
-                Error::new_parser(
-                    "Lua 4.0 can only call or index a name, a field, or a call result",
-                )
-                .into()
+            Expr::Access(_) | Expr::Upvalue(_) | Expr::Call(_) | Expr::Index(_) => {
+                self.fmt_expr(f, expr)
             }
+            Expr::Literal(_)
+            | Expr::Unary(_)
+            | Expr::Binary(_)
+            | Expr::Table(_)
+            | Expr::Function(_) => Error::new_parser(
+                "Lua 4.0 can only call or index a name, a field, or a call result",
+            )
+            .into(),
         }
     }
 
@@ -168,19 +215,60 @@ impl Scribe {
         Ok(())
     }
 
-    /// Format a table constructor on one line.
+    /// Format a table constructor.
     ///
-    /// Fields are separated by `, `; the switch between the positional and
-    /// the named part is written as `; `, as Lua 4.0 requires.
+    /// Fields are separated by `,`; the switch between the positional and
+    /// the named part is written as `;`, as Lua 4.0 requires. A constructor
+    /// with a function value writes each field on its own line, so that the
+    /// functions' bodies are indented under their fields; others are written
+    /// on one line.
     fn fmt_table(&mut self, f: &mut impl FmtWrite, table: &TableCons) -> Result<()> {
-        write!(f, "{{")?;
+        let multiline = table.fields.iter().any(|field| {
+            let value = match field {
+                Field::Positional(value) | Field::Named { value, .. } => value,
+            };
+            matches!(value, Expr::Function(_))
+        });
+        if !multiline {
+            write!(f, "{{")?;
+            self.fmt_table_fields(f, table, false)?;
+            write!(f, "}}")?;
+            return Ok(());
+        }
+        writeln!(f, "{{")?;
+        self.with_indent(|scribe| {
+            scribe.fmt_indent(f)?;
+            scribe.fmt_table_fields(f, table, true)?;
+            writeln!(f)?;
+            Ok(())
+        })?;
+        self.fmt_indent(f)?;
+        write!(f, "}}")?;
+        Ok(())
+    }
+
+    /// Format the fields of a table constructor, separated by a space or,
+    /// when `multiline`, by a line break and an indent.
+    fn fmt_table_fields(
+        &mut self,
+        f: &mut impl FmtWrite,
+        table: &TableCons,
+        multiline: bool,
+    ) -> Result<()> {
         let mut previous: Option<&Field> = None;
         for field in &table.fields {
             if let Some(previous) = previous {
-                if previous.is_positional() == field.is_positional() {
-                    write!(f, ", ")?;
+                let separator = if previous.is_positional() == field.is_positional() {
+                    ','
                 } else {
-                    write!(f, "; ")?;
+                    ';'
+                };
+                write!(f, "{separator}")?;
+                if multiline {
+                    writeln!(f)?;
+                    self.fmt_indent(f)?;
+                } else {
+                    write!(f, " ")?;
                 }
             }
             match field {
@@ -200,7 +288,6 @@ impl Scribe {
             }
             previous = Some(field);
         }
-        write!(f, "}}")?;
         Ok(())
     }
 

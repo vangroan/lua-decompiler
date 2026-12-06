@@ -370,7 +370,7 @@ pub(super) fn expression_effect(op: &Op, depth: u32) -> Option<(u32, u32)> {
         | Op::PushString { .. }
         | Op::PushNum { .. }
         | Op::PushNegNum { .. }
-        | Op::PushValue { .. }
+        | Op::PushUpvalue { .. }
         | Op::GetLocal { .. }
         | Op::GetGlobal { .. }
         | Op::CreateTable { .. } => (0, 1),

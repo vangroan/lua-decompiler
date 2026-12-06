@@ -14,24 +14,24 @@ use super::decoder::Opcode;
 const MAX_ARG_S: i64 = (1 << 25) - 1;
 
 /// Instruction with no argument.
-fn op(opcode: Opcode) -> u64 {
+pub(super) fn op(opcode: Opcode) -> u64 {
     opcode as u64
 }
 
 /// Instruction with an unsigned `U` argument.
-fn u(opcode: Opcode, value: u32) -> u64 {
+pub(super) fn u(opcode: Opcode, value: u32) -> u64 {
     opcode as u64 | (u64::from(value) << 6)
 }
 
 /// Instruction with a signed `S` argument, such as a jump offset relative to
 /// the next instruction.
-fn s(opcode: Opcode, value: i32) -> u64 {
+pub(super) fn s(opcode: Opcode, value: i32) -> u64 {
     let biased = u64::try_from(i64::from(value) + MAX_ARG_S).expect("argument in range");
     opcode as u64 | (biased << 6)
 }
 
 /// Instruction with `A` and `B` arguments.
-fn ab(opcode: Opcode, a: u32, b: u32) -> u64 {
+pub(super) fn ab(opcode: Opcode, a: u32, b: u32) -> u64 {
     opcode as u64 | (u64::from(b) << 6) | (u64::from(a) << 15)
 }
 
@@ -294,7 +294,8 @@ fn keeps_block_locals_across_break_stack_adjustments() {
     // while a do local t = b if t then break end end
     //
     // `break` pops the loop body's local (ip5) before jumping, and pushes a
-    // dead `nil` (ip7) to restore the compiler's stack count.
+    // dead `nil` (ip7) to restore the compiler's stack count. The local is
+    // named `c` because `a` and `b` are globals of the chunk.
     let source = decompile_frame(
         2,
         &[b"a", b"b"],
@@ -316,8 +317,8 @@ fn keeps_block_locals_across_break_stack_adjustments() {
         source,
         concat!(
             "while a do\n",
-            "    local a = b\n",
-            "    if a then\n",
+            "    local c = b\n",
+            "    if c then\n",
             "        break\n",
             "    end\n",
             "end\n",

@@ -47,7 +47,7 @@ pub enum Opcode {
     PushNum,
     PushNegNum,
 
-    PushValue,
+    PushUpvalue,
 
     GetLocal,
     GetGlobal,
@@ -190,7 +190,7 @@ pub(super) enum Op {
     PushNegNum {
         number_id: u32,
     },
-    PushValue {
+    PushUpvalue {
         upvalue: u32,
     },
     GetLocal {
@@ -307,7 +307,7 @@ impl Op {
             Self::PushString { .. } => Opcode::PushString,
             Self::PushNum { .. } => Opcode::PushNum,
             Self::PushNegNum { .. } => Opcode::PushNegNum,
-            Self::PushValue { .. } => Opcode::PushValue,
+            Self::PushUpvalue { .. } => Opcode::PushUpvalue,
             Self::GetLocal { .. } => Opcode::GetLocal,
             Self::GetGlobal { .. } => Opcode::GetGlobal,
             Self::GetTable => Opcode::GetTable,
@@ -384,7 +384,7 @@ impl fmt::Display for Op {
             Self::PushNum { number_id } | Self::PushNegNum { number_id } => {
                 write!(f, " N={number_id}")
             }
-            Self::PushValue { upvalue } => write!(f, " U={upvalue}"),
+            Self::PushUpvalue { upvalue } => write!(f, " U={upvalue}"),
             Self::GetLocal { stack_offset }
             | Self::GetIndexed { stack_offset }
             | Self::SetLocal { stack_offset } => write!(f, " L={stack_offset}"),
@@ -443,7 +443,9 @@ pub struct Proto {
     pub(super) source: String,
     line_defined: i32,
     pub(super) num_params: u32,
-    is_vararg: bool,
+    /// Whether the function takes `...`, which binds the extra arguments to
+    /// a local `arg` table after the fixed parameters.
+    pub(super) is_vararg: bool,
     pub(super) max_stack: u32,
     pub(super) locals: Box<[Local]>,
     pub(super) constants: Constants,
@@ -464,7 +466,8 @@ pub(super) struct Local {
 pub(super) struct Constants {
     pub(super) strings: Box<[String]>,
     pub(super) numbers: Box<[f64]>,
-    protos: Box<[Proto]>,
+    /// Nested function prototypes, referenced by `OP_CLOSURE`.
+    pub(super) protos: Box<[Proto]>,
 }
 
 /// Lua 4.0 bytecode chunk decoder.
@@ -502,7 +505,7 @@ impl TryFrom<u64> for Opcode {
             7 => PushString,
             8 => PushNum,
             9 => PushNegNum,
-            10 => PushValue,
+            10 => PushUpvalue,
             11 => GetLocal,
             12 => GetGlobal,
             13 => GetTable,
@@ -1158,7 +1161,7 @@ impl<'a> Decoder<'a> {
             PushNegNum => Op::PushNegNum {
                 number_id: arg_u as u32,
             },
-            PushValue => Op::PushValue {
+            PushUpvalue => Op::PushUpvalue {
                 upvalue: arg_u as u32,
             },
             GetLocal => Op::GetLocal {
@@ -1580,6 +1583,65 @@ pub(super) mod tests {
         bytes
     }
 
+    /// Function of a fixture chunk, with its nested functions and debug
+    /// locals.
+    ///
+    /// Chunks built from it use the corpus layout: little-endian, 4-byte
+    /// `int`, `size_t` and instructions, and 8-byte numbers. Each function
+    /// has the source name `fixture` and no line information.
+    pub(in crate::lua40) struct FunctionFixture<'a> {
+        pub(in crate::lua40) num_params: u32,
+        pub(in crate::lua40) is_vararg: bool,
+        pub(in crate::lua40) max_stack: u32,
+        pub(in crate::lua40) strings: &'a [&'a str],
+        /// Debug locals as `(name, startpc, endpc)`, empty when stripped.
+        pub(in crate::lua40) locals: &'a [(&'a str, u32, u32)],
+        /// Nested functions, indexed by `OP_CLOSURE`.
+        pub(in crate::lua40) protos: Vec<FunctionFixture<'a>>,
+        pub(in crate::lua40) instructions: Vec<u64>,
+    }
+
+    impl FunctionFixture<'_> {
+        /// Build a chunk whose main function is this one.
+        pub(in crate::lua40) fn chunk(&self) -> Vec<u8> {
+            let layout = Layout::new(Endian::Little, 4, 4, 4, 8);
+            let mut bytes = chunk_header(layout);
+            self.append(&mut bytes, layout);
+            bytes
+        }
+
+        /// Append the function in the field order of `LoadFunction` in
+        /// `lundump.c`.
+        fn append(&self, bytes: &mut Vec<u8>, layout: Layout) {
+            let size_t = usize::from(layout.size_t);
+            append_string(bytes, Some(b"fixture"), size_t, layout.endianess);
+            layout.append_int(bytes, 0);
+            layout.append_int(bytes, u64::from(self.num_params));
+            bytes.push(u8::from(self.is_vararg));
+            layout.append_int(bytes, u64::from(self.max_stack));
+            layout.append_int(bytes, self.locals.len() as u64);
+            for (name, startpc, endpc) in self.locals {
+                append_string(bytes, Some(name.as_bytes()), size_t, layout.endianess);
+                layout.append_int(bytes, u64::from(*startpc));
+                layout.append_int(bytes, u64::from(*endpc));
+            }
+            layout.append_int(bytes, 0);
+            layout.append_int(bytes, self.strings.len() as u64);
+            for string in self.strings {
+                append_string(bytes, Some(string.as_bytes()), size_t, layout.endianess);
+            }
+            layout.append_int(bytes, 0);
+            layout.append_int(bytes, self.protos.len() as u64);
+            for proto in &self.protos {
+                proto.append(bytes, layout);
+            }
+            layout.append_int(bytes, self.instructions.len() as u64);
+            for instruction in &self.instructions {
+                append_integer(bytes, *instruction, 4, layout.endianess);
+            }
+        }
+    }
+
     fn append_function(
         bytes: &mut Vec<u8>,
         layout: Layout,
@@ -1878,7 +1940,7 @@ pub(super) mod tests {
                     | Opcode::PushString
                     | Opcode::PushNum
                     | Opcode::PushNegNum
-                    | Opcode::PushValue
+                    | Opcode::PushUpvalue
                     | Opcode::GetLocal
                     | Opcode::GetGlobal
                     | Opcode::GetDotted
@@ -2467,13 +2529,14 @@ pub(super) mod tests {
 
         assert_eq!(
             decompile(&chunk).expect("table reads should parse"),
+            // The local is not named `a`, which would hide the global `a`.
             concat!(
-                "local a = 1\n",
+                "local h = 1\n",
                 "a = t.name\n",
                 "b = t[\"not a name\"]\n",
                 "c = t[\"end\"]\n",
                 "d = t[2]\n",
-                "e = t[a]\n",
+                "e = t[h]\n",
                 "f = t.x.y\n",
                 "g = fn().z\n",
             )

@@ -14,8 +14,11 @@
 //! 2. [`Parser`] rebuilds the syntax tree of one prototype. It steps through
 //!    the instructions while simulating the virtual machine's operand stack,
 //!    so values pushed onto the stack become expressions and the instructions
-//!    that consume them become statements. Locals are named from debug
-//!    information when the chunk has it, and given generated names otherwise.
+//!    that consume them become statements. Nested functions are parsed
+//!    where their closures are created, which names their upvalues. Locals
+//!    and parameters are named from debug information when the chunk has
+//!    it, and given generated names otherwise that no global or enclosing
+//!    local uses.
 //!    Control flow is rebuilt from jump targets: `cfg` resolves and checks
 //!    them, and `branch` identifies the conditions, short-circuit
 //!    expressions and their exits, which the parser turns into `if`,
@@ -29,7 +32,11 @@ mod cfg;
 #[cfg(test)]
 mod control_flow_tests;
 mod decoder;
+#[cfg(test)]
+mod function_tests;
 mod parser;
+#[cfg(test)]
+mod round_trip_tests;
 mod scribe;
 
 pub use decoder::{Decoder, Opcode, Proto};

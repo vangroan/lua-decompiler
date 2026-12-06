@@ -1,10 +1,42 @@
 //! Abstract syntax tree.
 use std::fmt::{self, Formatter};
 
-/// Abstract syntax tree.
+/// Reserved words of Lua 4.0, which cannot be used as names.
+///
+/// Taken from `token2string` in the reference `llex.c`. Lua 4.0 has no `in`,
+/// `true` or `false` keywords.
+pub const RESERVED_WORDS: [&str; 18] = [
+    "and", "break", "do", "else", "elseif", "end", "for", "function", "if", "local", "nil", "not",
+    "or", "repeat", "return", "then", "until", "while",
+];
+
+/// Check whether a string can be written as a bare Lua 4.0 name.
+///
+/// Such strings can be variable names and can use the `t.name` and
+/// `{name = v}` sugar instead of `t["name"]` and `{["name"] = v}`. The
+/// reference lexer accepts locale-dependent letters; only ASCII is accepted
+/// here so the output does not depend on the locale it is compiled under.
+pub fn is_lua_name(text: &str) -> bool {
+    let mut chars = text.chars();
+    let starts_name = chars
+        .next()
+        .is_some_and(|first| first == '_' || first.is_ascii_alphabetic());
+    starts_name
+        && chars.all(|rest| rest == '_' || rest.is_ascii_alphanumeric())
+        && !RESERVED_WORDS.contains(&text)
+}
+
+/// Abstract syntax tree of one decompiled function.
+///
+/// For the main chunk, `params` is empty and `is_vararg` is false.
 #[derive(Debug)]
 pub struct Syntax {
     pub root: Block,
+    /// Names of the fixed parameters, in order.
+    pub params: Vec<Ident>,
+    /// Whether the function takes `...`; the extra arguments are then in
+    /// the implicit local `arg`.
+    pub is_vararg: bool,
     pub debug: (),
 }
 
@@ -45,6 +77,40 @@ pub enum Stmt {
     GenericFor(Box<GenericFor>),
     /// `break` out of the innermost loop.
     Break,
+    /// Function definition statement, `function name(...) ... end`.
+    Function(Box<FunctionStmt>),
+}
+
+/// Function definition statement.
+///
+/// It is sugar for assigning a function expression to a variable or field,
+/// and compiles to the same instructions as that assignment (`funcstat` in
+/// the reference `lparser.c`):
+///
+/// ```lua
+/// function {name}({func.params}) {func.body} end
+/// ```
+#[derive(Debug)]
+pub struct FunctionStmt {
+    pub name: FuncName,
+    /// The function. For a [`FuncName::Method`], `params` leaves out the
+    /// implicit first parameter `self`.
+    pub func: Function,
+}
+
+/// Name a function statement assigns to.
+///
+/// Lua 4.0 allows only a name, optionally followed by one field or method
+/// name (`funcname` in the reference `lparser.c`).
+#[derive(Debug)]
+pub enum FuncName {
+    /// Local or global variable, `function name()`.
+    Name(Ident),
+    /// Field of a variable, `function table.key()`.
+    Field { table: Ident, key: Ident },
+    /// Method of a variable, `function table:key()`, whose first parameter
+    /// is the implicit `self`.
+    Method { table: Ident, key: Ident },
 }
 
 /// Local variable declaration.
@@ -159,6 +225,26 @@ pub enum Expr {
     Index(Box<Index>),
     /// Table constructor, `{ ... }`.
     Table(Box<TableCons>),
+    /// Function expression, `function(...) ... end`.
+    Function(Box<Function>),
+    /// Upvalue, `%name`: the value that the named local of the enclosing
+    /// function, or the named global, had when the closure was created.
+    Upvalue(Ident),
+}
+
+/// Function body with its parameter list.
+///
+/// ```lua
+/// function({params}, ...) {body} end
+/// ```
+#[derive(Debug)]
+pub struct Function {
+    /// Names of the fixed parameters, in order.
+    pub params: Vec<Ident>,
+    /// Whether the function takes `...`; the extra arguments are then in
+    /// the implicit local `arg`.
+    pub is_vararg: bool,
+    pub body: Block,
 }
 
 #[derive(Debug)]
