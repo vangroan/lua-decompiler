@@ -156,10 +156,31 @@ impl Scribe {
     }
 
     fn fmt_local_var(&mut self, f: &mut impl FmtWrite, local_var: &LocalVar) -> Result<()> {
-        let LocalVar { name, rhs } = local_var;
-        write!(f, "local {name} = ")?;
-        self.fmt_expr(f, rhs)?;
+        let LocalVar { names, values } = local_var;
+        if names.is_empty() || values.is_empty() {
+            return Error::new_parser("local declaration needs a name and a value").into();
+        }
+        write!(f, "local ")?;
+        for (index, name) in names.iter().enumerate() {
+            if index != 0 {
+                write!(f, ", ")?;
+            }
+            write!(f, "{name}")?;
+        }
+        write!(f, " = ")?;
+        self.fmt_expr_list(f, values)?;
         writeln!(f)?;
+        Ok(())
+    }
+
+    /// Format a comma-separated list of expressions.
+    fn fmt_expr_list(&mut self, f: &mut impl FmtWrite, exprs: &[Expr]) -> Result<()> {
+        for (index, expr) in exprs.iter().enumerate() {
+            if index != 0 {
+                write!(f, ", ")?;
+            }
+            self.fmt_expr(f, expr)?;
+        }
         Ok(())
     }
 
@@ -390,12 +411,7 @@ impl Scribe {
         write!(f, "return")?;
         if !values.is_empty() {
             write!(f, " ")?;
-            for (index, value) in values.iter().enumerate() {
-                if index != 0 {
-                    write!(f, ", ")?;
-                }
-                self.fmt_expr(f, value)?;
-            }
+            self.fmt_expr_list(f, values)?;
         }
         writeln!(f)?;
         Ok(())
@@ -414,24 +430,27 @@ impl Scribe {
             write!(f, ":{method}")?;
         }
         write!(f, "(")?;
-        for (i, arg) in call.args.iter().enumerate() {
-            if i != 0 {
-                write!(f, ", ")?;
-            }
-            self.fmt_expr(f, arg)?;
-        }
+        self.fmt_expr_list(f, &call.args)?;
         write!(f, ")")?;
         Ok(())
     }
 
     fn fmt_assign(&mut self, f: &mut impl FmtWrite, assign: &Assign) -> Result<()> {
-        let Assign { target, rhs } = assign;
-        match target {
-            Var::Name(name) => write!(f, "{name}")?,
-            Var::Index(index) => self.fmt_index(f, index)?,
+        let Assign { targets, values } = assign;
+        if targets.is_empty() || values.is_empty() {
+            return Error::new_parser("assignment needs a target and a value").into();
+        }
+        for (index, target) in targets.iter().enumerate() {
+            if index != 0 {
+                write!(f, ", ")?;
+            }
+            match target {
+                Var::Name(name) => write!(f, "{name}")?,
+                Var::Index(index) => self.fmt_index(f, index)?,
+            }
         }
         write!(f, " = ")?;
-        self.fmt_expr(f, rhs)?;
+        self.fmt_expr_list(f, values)?;
         writeln!(f)?;
         Ok(())
     }

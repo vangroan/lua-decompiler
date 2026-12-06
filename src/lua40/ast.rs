@@ -115,24 +115,31 @@ pub enum FuncName {
 
 /// Local variable declaration.
 ///
+/// Holds one name per value, except that a call last in `values` may
+/// provide the values of several names, as in `local a, b = f()`.
+///
 /// ```lua
-/// local {name} = {rhs}
+/// local {names} = {values}
 /// ```
 #[derive(Debug)]
 pub struct LocalVar {
-    pub name: Ident,
-    pub rhs: Expr,
+    pub names: Vec<Ident>,
+    pub values: Vec<Expr>,
 }
 
-/// Assignment of one value to an existing variable.
+/// Assignment to one or more existing variables.
+///
+/// Values are adjusted to the number of targets as Lua does: missing values
+/// are `nil`, extra values are evaluated and discarded, and a call last in
+/// `values` provides the values of all remaining targets.
 ///
 /// ```lua
-/// {target} = {rhs}
+/// {targets} = {values}
 /// ```
 #[derive(Debug)]
 pub struct Assign {
-    pub target: Var,
-    pub rhs: Expr,
+    pub targets: Vec<Var>,
+    pub values: Vec<Expr>,
 }
 
 /// Assignable location: the left-hand side of an assignment.

@@ -2249,6 +2249,45 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn writes_concat_chains_right_nested() {
+        // s = a .. b .. c
+        // s = (a .. b) .. c
+        //
+        // `luaK_code2` merges an OP_CONCAT into the OP_CONCAT just before it,
+        // so the first is one OP_CONCAT 3, while the second pushes `c`
+        // between two OP_CONCAT 2. Right-nesting the first recompiles it to
+        // OP_CONCAT 3; left-nesting would not.
+        let get_global = Opcode::GetGlobal as u64;
+        let chunk = FunctionFixture {
+            num_params: 0,
+            is_vararg: false,
+            max_stack: 3,
+            strings: &["s", "a", "b", "c"],
+            locals: &[],
+            protos: vec![],
+            instructions: vec![
+                instruction_u(get_global, 1),
+                instruction_u(get_global, 2),
+                instruction_u(get_global, 3),
+                instruction_u(Opcode::Concat as u64, 3),
+                instruction_u(Opcode::SetGlobal as u64, 0),
+                instruction_u(get_global, 1),
+                instruction_u(get_global, 2),
+                instruction_u(Opcode::Concat as u64, 2),
+                instruction_u(get_global, 3),
+                instruction_u(Opcode::Concat as u64, 2),
+                instruction_u(Opcode::SetGlobal as u64, 0),
+                0,
+            ],
+        }
+        .chunk();
+        assert_eq!(
+            decompile(&chunk).expect("concat chains should parse"),
+            "s = (a .. (b .. c))\ns = ((a .. b) .. c)\n"
+        );
+    }
+
+    #[test]
     fn parses_call_results_and_tail_calls_without_changing_return_base() {
         let result_chunk = make_chunk_with_tables(
             Layout::new(Endian::Little, 4, 4, 4, 8),
@@ -2577,8 +2616,9 @@ pub(super) mod tests {
 
     #[test]
     fn rejects_unsupported_and_malformed_table_writes() {
-        // t.x, y = 1, 2 stores through OP_SETTABLE 4 1, with `2` between the
-        // key and the value.
+        // A malformed `t.x, y = 1, 2`. The compiler stores `t.x` last, with
+        // OP_SETTABLE 3 3 removing the table and key too; OP_SETTABLE 4 1
+        // would leave them on the stack.
         let multiple = make_table_chunk(
             b"multiple",
             &[b"t", b"x", b"y"],
@@ -2592,9 +2632,12 @@ pub(super) mod tests {
                 0,
             ],
         );
-        let error = decompile(&multiple).expect_err("multiple assignment is unsupported");
-        assert!(error.contains("\"multiple\"@ip5"), "{error}");
-        assert!(error.contains("multiple assignment"), "{error}");
+        let error = decompile(&multiple).expect_err("malformed assignment is rejected");
+        assert!(error.contains("\"multiple\"@ip4"), "{error}");
+        assert!(
+            error.contains("SETTABLE A=4 B=1 at ip5 does not store target 1"),
+            "{error}"
+        );
 
         let short_pop = make_table_chunk(
             b"short-pop",

@@ -33,9 +33,8 @@ const MISMATCHES_SHOWN: usize = 10;
 
 /// Lua sources whose compiled main chunks must survive a round trip.
 ///
-/// They cover each construct the decompiler reconstructs. Multiple
-/// assignment is left out until it is supported.
-const FIXTURES: [&str; 26] = [
+/// They cover each construct the decompiler reconstructs.
+const FIXTURES: [&str; 32] = [
     // Statements and expressions.
     "x = 1 y = -2.5 z = \"text\\n\" w = nil",
     "x = (a + 1) * b / c ^ 2 - -d",
@@ -68,6 +67,14 @@ const FIXTURES: [&str; 26] = [
     "f(a, g(b)) x = h(g()) o:m(g(), k(1, l())) if f(g()) then h() end",
     "function r(x) return x, g(x) end function s(...) return h(unpack(arg)) end",
     "local x = 1 return x, f(x, g())",
+    // Multiple assignment and declarations.
+    "a, b = b, a t.x, a, u[k] = 1, 2, 3 a, t.x = 1, 2 a = 1, 2 a, b, c = 1",
+    "a, b = f() local c, d = f() local e, g = 1, f() a = f(), g()",
+    "local p, q a, p, q = 1 p, q = q, p t[p], t[q] = t[q], t[p]",
+    // Concatenation chains.
+    "s = a .. b .. c .. d s = (a .. b) .. c s = a .. (b .. c) .. d",
+    "s = f(a .. b, c) .. g() .. \"x\"",
+    "local s = \"a\" .. (b or c) .. e .. (d and f)",
 ];
 
 /// The reference compiler, `luac` 4.0, built by the `luac40` crate.

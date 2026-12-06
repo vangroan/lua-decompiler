@@ -174,6 +174,24 @@ enum Slot {
     /// `OP_TAILCALL` or `OP_RETURN` of a `return`. Its results, however many,
     /// are modelled as this one slot, which only such a list may consume.
     OpenCall(Box<Call>),
+    /// First of the values of a call adjusted to `results` values, two or
+    /// more (`OP_CALL A B` with `1 < B < MULT_RET`), followed by
+    /// `results - 1` [`Slot::MoreResults`].
+    ///
+    /// `adjust_mult_assign` in `lparser.c` adjusts a call that ends the
+    /// value list of a multiple assignment or `local` declaration to the
+    /// number of variables left, so only those statements consume it.
+    MultiCall { call: Box<Call>, results: u32 },
+    /// Later value of a [`Slot::MultiCall`] below it.
+    MoreResults,
+    /// Call whose results are all discarded (`OP_CALL A 0`), ending the
+    /// value list of an assignment with more values than targets, as in
+    /// `a = f(), g()`.
+    ///
+    /// Unlike a call statement, it is evaluated before the assignment
+    /// stores its values. It takes no stack slot in the virtual machine;
+    /// the assignment right after it removes it before counting slots.
+    Discarded(Box<Call>),
 }
 
 /// Table constructor under construction on the operand stack.
@@ -425,6 +443,19 @@ impl<'a> Parser<'a> {
             None => {}
         }
 
+        // A store, or a `POP` of surplus values right before one, may start
+        // a multiple assignment. A `POP` before a `break` belongs to the
+        // `break` instead.
+        if let (Mode::Block(scope), true) = (mode, is_store(op) || matches!(op, Op::Pop { .. })) {
+            let break_follows = matches!(op, Op::Pop { .. })
+                && matches!(self.cfg.branch(ip.offset(1)), Some(Branch::Jump { .. }));
+            if !break_follows {
+                if let Some(next) = self.parse_multiple_assignment(ip, scope)? {
+                    return Ok(next);
+                }
+            }
+        }
+
         match op {
             Op::End => Error::new_parser("OP_END before the end of the function").into(),
             Op::Return { stack_offset } => self.parse_return(ip, *stack_offset),
@@ -622,6 +653,21 @@ impl<'a> Parser<'a> {
             ))
             .into();
         }
+        let name = self.bind_next_local(ip)?;
+        self.emit_node(
+            ip,
+            Node::Stmt(Stmt::LocalVar(LocalVar {
+                names: vec![Ident::new(&name)],
+                values: vec![rhs],
+            })),
+        )?;
+        Ok(name)
+    }
+
+    /// Make the slot at the end of the active locals a new local, named at
+    /// `ip`, and return its name.
+    fn bind_next_local(&mut self, ip: Ip) -> Result<String> {
+        let stack_offset = self.local_end;
         let name = self
             .debug_local_name(stack_offset, ip)
             .unwrap_or_else(|| self.local_namer.next());
@@ -633,16 +679,15 @@ impl<'a> Parser<'a> {
             name: name.clone(),
             stack_offset,
         });
-        self.emit_node(
-            ip,
-            Node::Stmt(Stmt::LocalVar(LocalVar {
-                name: Ident::new(&name),
-                rhs,
-            })),
-        )?;
         Ok(name)
     }
 
+    /// Declare the pending values up to and including stack offset
+    /// `stack_offset` as locals, each with its value as initializer.
+    ///
+    /// The values of a call adjusted to several results are declared
+    /// together, `local a, b = f()`, even past `stack_offset`: written
+    /// separately, the call would provide only one value.
     fn promote_stack_locals(&mut self, stack_offset: u32, ip: Ip) -> Result<()> {
         while stack_offset >= self.local_end {
             let relative = usize::try_from(stack_offset - self.local_end)
@@ -654,24 +699,32 @@ impl<'a> Parser<'a> {
                 .into();
             }
             let value = self.stack.remove(0);
-            let local_offset = self.local_end;
-            let name = self
-                .debug_local_name(local_offset, ip)
-                .unwrap_or_else(|| self.local_namer.next());
-            self.local_end = self
-                .local_end
-                .checked_add(1)
-                .ok_or_else(|| Error::new_parser("local stack size overflows"))?;
-            self.locals.push(Local {
-                name: name.clone(),
-                stack_offset: local_offset,
-            });
+            let origin = value.origin;
+            let (values, slots) = match value.slot {
+                Slot::MultiCall { call, results } => (vec![Expr::Call(call)], results),
+                slot => (vec![StackValue { slot, origin }.into_expr()?], 1),
+            };
+            let mut names = vec![Ident::new(self.bind_next_local(ip)?)];
+            for _ in 1..slots {
+                match self.stack.first() {
+                    Some(StackValue {
+                        slot: Slot::MoreResults,
+                        ..
+                    }) => {
+                        self.stack.remove(0);
+                    }
+                    _ => {
+                        return Error::new_parser(format!(
+                            "call at ip{origin} is missing one of its {slots} results"
+                        ))
+                        .into()
+                    }
+                }
+                names.push(Ident::new(self.bind_next_local(ip)?));
+            }
             self.emit_node(
-                value.origin,
-                Node::Stmt(Stmt::LocalVar(LocalVar {
-                    name: Ident::new(name),
-                    rhs: value.into_expr()?,
-                })),
+                origin,
+                Node::Stmt(Stmt::LocalVar(LocalVar { names, values })),
             )?;
         }
         Ok(())
@@ -897,19 +950,27 @@ impl<'a> Parser<'a> {
         self.push_expr(ip, Expr::Unary(Box::new(UnaryExpr { op, rhs })))
     }
 
+    /// `OP_CONCAT U`: `v_1..v_u -> v_1 .. v_2 .. ... .. v_u`.
+    ///
+    /// The chain is built right-nested, `v_1 .. (v_2 .. v_3)`, as `..` is
+    /// right-associative. Compiling it emits the inner `OP_CONCAT 2` right
+    /// before the outer one, and `luaK_code2` in `lcode.c` merges each
+    /// `OP_CONCAT` into an `OP_CONCAT` just before it, which restores
+    /// `OP_CONCAT U`. A left-nested chain would push `v_3` between the two
+    /// and compile to separate instructions.
     fn parse_concat(&mut self, ip: Ip, count: u32) -> Result<()> {
         let count = usize::try_from(count)
             .map_err(|_| Error::new_parser("CONCAT count cannot be represented"))?;
         if count == 0 {
             return Error::new_parser("CONCAT must consume at least one value").into();
         }
-        let mut values = self.pop_exprs(count)?.into_iter();
+        let mut values = self.pop_exprs(count)?.into_iter().rev();
         let mut expression = values.next().ok_or_else(err_stack_underflow)?;
         for value in values {
             expression = Expr::Binary(Box::new(BinExpr {
                 op: BinOp::Concat,
-                lhs: expression,
-                rhs: value,
+                lhs: value,
+                rhs: expression,
             }));
         }
         self.push_expr(ip, expression)
@@ -968,20 +1029,32 @@ impl<'a> Parser<'a> {
     /// `B = 0` is a call statement and `B = 1` a call expression.
     /// `B = MULT_RET` keeps all results; the compiler emits it only for the
     /// last expression of an argument or return list, and the instruction
-    /// right after consumes it (see [`Slot::OpenCall`]). Other counts
-    /// adjust a call to a multiple assignment, which is not supported yet.
+    /// right after consumes it (see [`Slot::OpenCall`]). Other counts end
+    /// the value list of a multiple assignment or declaration (see
+    /// [`Slot::MultiCall`]).
+    ///
+    /// A call without results right before a store is not a statement but
+    /// the discarded last value of an assignment, as in `a = f(), g()`: a
+    /// statement always pushes a value before it stores one.
     fn parse_call(&mut self, ip: Ip, stack_offset: u32, results: u32) -> Result<()> {
-        if !matches!(results, 0 | 1 | MULT_RET) {
-            return Error::new_parser(format!(
-                "calls returning {results} values (multiple assignment) are not supported"
-            ))
-            .into();
-        }
         let call = Box::new(self.take_call_operands(ip, stack_offset)?);
         match results {
+            0 if self.cfg.op(ip.offset(1)).is_some_and(is_store) => {
+                self.push_slot(ip, Slot::Discarded(call))
+            }
             0 => self.emit_node(ip, Node::Stmt(Stmt::Call(call))),
             1 => self.push_expr(ip, Expr::Call(call)),
-            _ => self.push_slot(ip, Slot::OpenCall(call)),
+            MULT_RET => self.push_slot(ip, Slot::OpenCall(call)),
+            _ => {
+                let count = usize::try_from(results)
+                    .map_err(|_| Error::new_parser("call result count cannot be represented"))?;
+                self.reserve_stack(count)?;
+                self.push_slot(ip, Slot::MultiCall { call, results })?;
+                for _ in 1..count {
+                    self.push_slot(ip, Slot::MoreResults)?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1203,6 +1276,173 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// Parse the multiple assignment starting at `ip`, if one does, and
+    /// return the instruction after it.
+    ///
+    /// `assignment` in `lparser.c` compiles `v_1, ..., v_n = e_1, ..., e_m`
+    /// as:
+    ///
+    /// ```text
+    /// t_i k_i (each indexed v_i, in order)    e_1 .. e_m    [POP m - n]
+    /// store v_n  ..  store v_1    [POP 2k]
+    /// ```
+    ///
+    /// Values are adjusted to `n` first: missing ones are pushed as `nil`
+    /// (merged into the pushes of the values), surplus ones are popped, and
+    /// a last call is adjusted to the missing count (see
+    /// [`Slot::MultiCall`]) or, with no values missing, to none (see
+    /// [`Slot::Discarded`]). Then the stores run from the last target to the
+    /// first. A table store `OP_SETTABLE A 1` pops only its value, leaving
+    /// the table and key of each of the `k` indexed targets below as
+    /// garbage, so its `A` is `2 * (indexed targets after it) + j + 2` for
+    /// target `v_j`. The `OP_POP 2k` that removes the garbage is merged
+    /// into the last store when that is a table store.
+    ///
+    /// Statements push before they store, so consecutive stores are always
+    /// one statement. A single store without surplus values is left to the
+    /// single-assignment parsers.
+    fn parse_multiple_assignment(&mut self, ip: Ip, scope: Scope) -> Result<Option<Ip>> {
+        let (surplus, first) = match self.cfg.op(ip) {
+            Some(Op::Pop { n }) => (*n, ip.offset(1)),
+            _ => (0, ip),
+        };
+        let mut stores: Vec<(Ip, Op)> = Vec::new();
+        let mut at = first;
+        while at < scope.end {
+            let Some(op) = self.cfg.op(at).filter(|op| is_store(op)) else {
+                break;
+            };
+            stores.push((at, op.clone()));
+            at = at.offset(1);
+            if matches!(op, Op::SetTable { pop_count, .. } if *pop_count != 1) {
+                break;
+            }
+        }
+        let discarded = matches!(
+            self.stack.last(),
+            Some(StackValue {
+                slot: Slot::Discarded(_),
+                ..
+            })
+        );
+        if stores.is_empty() || (stores.len() == 1 && surplus == 0 && !discarded) {
+            return Ok(None);
+        }
+
+        let target_count = u32::try_from(stores.len())
+            .map_err(|_| Error::new_parser("assignment target count cannot be represented"))?;
+        let indexed = stores
+            .iter()
+            .filter(|(_, op)| matches!(op, Op::SetTable { .. }))
+            .count();
+        let garbage = u32::try_from(indexed * 2)
+            .map_err(|_| Error::new_parser("assignment target count cannot be represented"))?;
+
+        // Check the table stores' operands, and find the garbage `OP_POP`.
+        let mut garbage_seen = 0;
+        for (index, (store_ip, op)) in stores.iter().enumerate() {
+            let Op::SetTable {
+                table_offset,
+                pop_count,
+            } = op
+            else {
+                continue;
+            };
+            let position = target_count - u32::try_from(index).unwrap_or(u32::MAX);
+            let expected_offset = garbage_seen + position + 2;
+            let expected_pops = if index + 1 == stores.len() {
+                1 + garbage
+            } else {
+                1
+            };
+            if (*table_offset, *pop_count) != (expected_offset, expected_pops) {
+                return Error::new_parser(format!(
+                    "SETTABLE A={table_offset} B={pop_count} at ip{store_ip} does not store \
+                     target {position} of a {target_count}-target assignment \
+                     (expected A={expected_offset} B={expected_pops})"
+                ))
+                .into();
+            }
+            garbage_seen += 2;
+        }
+        let ends_with_table_store = matches!(stores.last(), Some((_, Op::SetTable { .. })));
+        let mut next = at;
+        if garbage > 0 && !ends_with_table_store {
+            match self.cfg.op(at) {
+                Some(Op::Pop { n }) if *n == garbage && at < scope.end => next = at.offset(1),
+                _ => {
+                    return Error::new_parser(format!(
+                        "assignment leaves the {garbage} table and key values of its \
+                         indexed targets on the stack"
+                    ))
+                    .into()
+                }
+            }
+        }
+
+        // The statement's own slots: target tables and keys, values, and
+        // surplus values. A discarded call takes no slot.
+        let discarded = if discarded { self.stack.pop() } else { None };
+        let total = usize::try_from(garbage + target_count + surplus)
+            .map_err(|_| Error::new_parser("assignment size cannot be represented"))?;
+        if total > self.stack.len() {
+            return Err(err_stack_underflow());
+        }
+        let statement_base = self
+            .depth()?
+            .checked_sub(u32::try_from(total).unwrap_or(u32::MAX))
+            .ok_or_else(err_stack_underflow)?;
+
+        // Local targets below the statement may still be undeclared.
+        for (store_ip, op) in &stores {
+            if let Op::SetLocal { stack_offset } = op {
+                if *stack_offset >= statement_base {
+                    return Error::new_parser(format!(
+                        "SETLOCAL at ip{store_ip} stores into a value of its own assignment"
+                    ))
+                    .into();
+                }
+                if *stack_offset >= self.local_end {
+                    self.promote_stack_locals(*stack_offset, ip)?;
+                }
+            }
+        }
+
+        let mut slots = self.stack.split_off(self.stack.len() - total).into_iter();
+        let mut prefixes = Vec::with_capacity(indexed * 2);
+        for _ in 0..indexed * 2 {
+            prefixes.push(slots.next().ok_or_else(err_stack_underflow)?.into_expr()?);
+        }
+        let mut prefixes = prefixes.into_iter();
+        let mut values: Vec<StackValue> = slots.collect();
+        values.extend(discarded);
+        let values = value_list(values)?;
+
+        // Targets in source order are the stores in reverse.
+        let mut targets = Vec::with_capacity(stores.len());
+        for (_, op) in stores.iter().rev() {
+            targets.push(match op {
+                Op::SetLocal { stack_offset } => {
+                    Var::Name(Ident::new(self.local_name(*stack_offset, ip)?))
+                }
+                Op::SetGlobal { string_id } => {
+                    Var::Name(Ident::new(self.string_constant(*string_id)?))
+                }
+                _ => {
+                    let (Some(table), Some(key)) = (prefixes.next(), prefixes.next()) else {
+                        return Err(err_stack_underflow());
+                    };
+                    Var::Index(Box::new(Index { table, key }))
+                }
+            });
+        }
+        self.emit_node(
+            ip,
+            Node::Stmt(Stmt::Assign(Box::new(Assign { targets, values }))),
+        )?;
+        Ok(Some(next))
+    }
+
     /// Borrow the constructor on top of the operand stack.
     fn top_table_builder(&mut self, opcode: &str) -> Result<&mut TableBuilder> {
         match self.stack.last_mut() {
@@ -1240,8 +1480,70 @@ impl StackValue {
                 self.origin
             ))
             .into(),
+            Slot::MultiCall { results, .. } => Error::new_parser(format!(
+                "call at ip{} is adjusted to {results} results, but only one of them is used",
+                self.origin
+            ))
+            .into(),
+            Slot::MoreResults => Error::new_parser(format!(
+                "extra result of the call at ip{} is used on its own",
+                self.origin
+            ))
+            .into(),
+            Slot::Discarded(_) => Error::new_parser(format!(
+                "call at ip{} returns no value, but its value is used",
+                self.origin
+            ))
+            .into(),
         }
     }
+}
+
+/// Convert the value list of an assignment or declaration, bottom value
+/// first, into expressions.
+///
+/// A call adjusted to several results ([`Slot::MultiCall`] and its
+/// [`Slot::MoreResults`]) becomes one expression, and must end the list,
+/// as `adjust_mult_assign` in `lparser.c` only adjusts the last value. A
+/// discarded call ([`Slot::Discarded`]) must end it too.
+fn value_list(values: Vec<StackValue>) -> Result<Vec<Expr>> {
+    let count = values.len();
+    let mut values = values.into_iter().enumerate();
+    let mut exprs = Vec::new();
+    while let Some((index, value)) = values.next() {
+        match value.slot {
+            Slot::MultiCall { call, results } => {
+                let results = usize::try_from(results)
+                    .map_err(|_| Error::new_parser("call result count cannot be represented"))?;
+                if index + results != count {
+                    return Error::new_parser(format!(
+                        "call at ip{} provides {results} values but does not end its value list",
+                        value.origin
+                    ))
+                    .into();
+                }
+                for (_, more) in values.by_ref() {
+                    if !matches!(more.slot, Slot::MoreResults) {
+                        return Error::new_parser(format!(
+                            "value pushed at ip{} sits among the results of the call at ip{}",
+                            more.origin, value.origin
+                        ))
+                        .into();
+                    }
+                }
+                exprs.push(Expr::Call(call));
+            }
+            Slot::Discarded(call) if index + 1 == count => exprs.push(Expr::Call(call)),
+            slot => exprs.push(
+                StackValue {
+                    slot,
+                    origin: value.origin,
+                }
+                .into_expr()?,
+            ),
+        }
+    }
+    Ok(exprs)
 }
 
 /// Convert the values of an argument or return list, bottom value first,
@@ -1918,6 +2220,14 @@ fn build_tree(tree: &BoolTree, atoms: Vec<Expr>, tail: Option<Expr>) -> Result<E
     build(tree, &mut atoms, &mut tail)
 }
 
+/// Check whether an instruction stores a value into a variable or field.
+fn is_store(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::SetLocal { .. } | Op::SetGlobal { .. } | Op::SetTable { .. }
+    )
+}
+
 /// Build the statement that assigns `rhs` to `target`.
 ///
 /// A function assigned to a name, or to a field `name.key` whose key is a
@@ -1929,7 +2239,10 @@ fn build_tree(tree: &BoolTree, atoms: Vec<Expr>, tail: Option<Expr>) -> Result<E
 /// generated names avoid it.
 fn assignment(target: Var, rhs: Expr) -> Stmt {
     let Expr::Function(mut func) = rhs else {
-        return Stmt::Assign(Box::new(Assign { target, rhs }));
+        return Stmt::Assign(Box::new(Assign {
+            targets: vec![target],
+            values: vec![rhs],
+        }));
     };
     let name = match target {
         Var::Name(name) => FuncName::Name(name),
@@ -1952,8 +2265,8 @@ fn assignment(target: Var, rhs: Expr) -> Stmt {
             }
             index => {
                 return Stmt::Assign(Box::new(Assign {
-                    target: Var::Index(Box::new(index)),
-                    rhs: Expr::Function(func),
+                    targets: vec![Var::Index(Box::new(index))],
+                    values: vec![Expr::Function(func)],
                 }))
             }
         },

@@ -26,6 +26,8 @@
 //! 3. [`Scribe`] formats the syntax tree as Lua 4.0 source text. It refuses
 //!    to write a tree that has no valid Lua 4.0 form.
 
+#[cfg(test)]
+mod assignment_tests;
 mod ast;
 mod branch;
 #[cfg(test)]
