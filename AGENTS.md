@@ -34,6 +34,8 @@ control-flow offsets are part of the implementation contract.
   structured control flow, nested functions, and local naming.
 - `src/lua40/scribe.rs` - AST-to-Lua source formatter.
 - `src/lua40/control_flow_tests.rs` - end-to-end control-flow fixtures.
+- `src/lua40/assignment_tests.rs` - end-to-end fixtures for multiple
+  assignment and multiple-value `local` declarations.
 - `src/lua40/call_tests.rs` - end-to-end fixtures for calls that keep all
   their results (`MULT_RET`), tail calls, and return lists.
 - `src/lua40/function_tests.rs` - end-to-end fixtures for nested functions,
