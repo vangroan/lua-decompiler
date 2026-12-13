@@ -2688,9 +2688,11 @@ pub(super) mod tests {
 
     #[test]
     fn parses_table_writes_and_merged_pops() {
-        // local v = 7
-        // t.x = v          -- OP_SETTABLE 3 3
-        // t[v] = t.x       -- OP_SETTABLE 3 4: merges the POP of local `v`
+        // do
+        //     local v = 7
+        //     t.x = v          -- OP_SETTABLE 3 3
+        //     t[v] = t.x       -- OP_SETTABLE 3 4: merges the POP of local `v`
+        // end
         // return
         let chunk = make_table_chunk(
             b"writes",
@@ -2711,10 +2713,10 @@ pub(super) mod tests {
             ],
         );
 
-        // The bare `return` shows that the merged pop also removed local `a`.
+        // At function level, only a `do ... end` block pops its locals.
         assert_eq!(
             decompile(&chunk).expect("table writes should parse"),
-            "local a = 7\nt.x = a\nt[a] = t.x\nreturn\n"
+            "do\n    local a = 7\n    t.x = a\n    t[a] = t.x\nend\nreturn\n"
         );
     }
 

@@ -52,6 +52,190 @@ fn stores_all_values_before_assigning_them() {
 }
 
 #[test]
+fn keeps_locals_popped_at_the_end_of_a_block() {
+    // do local x = 1 end
+    // do local x = f() local y, z = f() end
+    //
+    // At function level nothing but the OP_POP shows that the block exists.
+    // It also tells the local `x = f()` from the call statement `f()`,
+    // which would keep no result.
+    let main = main_function(
+        3,
+        &["f"],
+        vec![
+            s(Opcode::PushInt, 1),
+            u(Opcode::Pop, 1),
+            u(Opcode::GetGlobal, 0),
+            ab(Opcode::Call, 0, 1),
+            u(Opcode::GetGlobal, 0),
+            ab(Opcode::Call, 1, 2),
+            u(Opcode::Pop, 3),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        decompile_fixture(&main),
+        concat!(
+            "do\n",
+            "    local a = 1\n",
+            "end\n",
+            "do\n",
+            "    local b = f()\n",
+            "    local c, d = f()\n",
+            "end\n",
+        )
+    );
+}
+
+#[test]
+fn separates_nested_blocks_that_share_a_nil_push() {
+    // if a then local x do local y end end
+    //
+    // Both locals come from one merged `OP_PUSHNIL 2`. The first OP_POP ends
+    // the inner block, and the second the `then` block, which needs no `do`.
+    let main = main_function(
+        2,
+        &["a"],
+        vec![
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 3),
+            u(Opcode::PushNil, 2),
+            u(Opcode::Pop, 1),
+            u(Opcode::Pop, 1),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        decompile_fixture(&main),
+        concat!(
+            "if a then\n",
+            "    local b = nil\n",
+            "    do\n",
+            "        local c = nil\n",
+            "    end\n",
+            "end\n",
+        )
+    );
+}
+
+#[test]
+fn keeps_surplus_values_of_declarations() {
+    // local x, y = 1, 2, f() + 3
+    //
+    // Compiles the same as a block that declares the third value, which is
+    // how it is written. With debug information, `x` and `y` are active only
+    // after the OP_POP, and the third value has no name.
+    let instructions = vec![
+        s(Opcode::PushInt, 1),
+        s(Opcode::PushInt, 2),
+        u(Opcode::GetGlobal, 0),
+        ab(Opcode::Call, 2, 1),
+        s(Opcode::AddI, 3),
+        u(Opcode::Pop, 1),
+        op(Opcode::End),
+    ];
+    let stripped = main_function(3, &["f"], instructions.clone());
+    assert_eq!(
+        decompile_fixture(&stripped),
+        concat!(
+            "local a = 1\n",
+            "local b = 2\n",
+            "do\n",
+            "    local c = (f() + 3)\n",
+            "end\n",
+        )
+    );
+
+    let with_names = FunctionFixture {
+        locals: &[("x", 6, 7), ("y", 6, 7)],
+        ..main_function(3, &["f"], instructions)
+    };
+    assert_eq!(
+        decompile_fixture(&with_names),
+        concat!(
+            "local x = 1\n",
+            "local y = 2\n",
+            "do\n",
+            "    local a = (f() + 3)\n",
+            "end\n",
+        )
+    );
+}
+
+#[test]
+fn separates_a_block_from_the_break_after_it() {
+    // while a do do local x = 1 end break end
+    //
+    // A `break` that pops locals restores them with a dead OP_PUSHNIL after
+    // its jump. There is none here, so the OP_POP ends the `do` block.
+    let main = main_function(
+        1,
+        &["a"],
+        vec![
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 4),
+            s(Opcode::PushInt, 1),
+            u(Opcode::Pop, 1),
+            s(Opcode::Jump, 1),
+            s(Opcode::Jump, -6),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        decompile_fixture(&main),
+        concat!(
+            "while a do\n",
+            "    do\n",
+            "        local b = 1\n",
+            "    end\n",
+            "    break\n",
+            "end\n",
+        )
+    );
+}
+
+#[test]
+fn rejects_pops_that_do_not_end_a_block() {
+    // local x, y = f(), with only `y` popped: one statement declares both.
+    let split = main_function(
+        2,
+        &["f"],
+        vec![
+            u(Opcode::GetGlobal, 0),
+            ab(Opcode::Call, 0, 2),
+            u(Opcode::Pop, 1),
+            op(Opcode::End),
+        ],
+    );
+    let error = decompile(&split.chunk()).expect_err("split declaration must fail");
+    assert!(
+        error.contains("removes only some of the locals declared at ip1"),
+        "{error}"
+    );
+
+    // local x = 1 if a then <pop x> <push 2> end: the branch removes a local
+    // of the enclosing block, even though the depth matches at its end.
+    let outer = main_function(
+        2,
+        &["a"],
+        vec![
+            s(Opcode::PushInt, 1),
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 2),
+            u(Opcode::Pop, 1),
+            s(Opcode::PushInt, 2),
+            op(Opcode::End),
+        ],
+    );
+    let error = decompile(&outer.chunk()).expect_err("popping an outer local must fail");
+    assert!(error.contains("@ip3"), "{error}");
+    assert!(
+        error.contains("not a local declared in the same block"),
+        "{error}"
+    );
+}
+
+#[test]
 fn keeps_indexed_targets_below_the_values() {
     // t.x, a, u[k] = 1, 2, 3
     // a, t.x = 1, 2
