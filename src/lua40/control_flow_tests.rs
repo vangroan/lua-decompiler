@@ -580,6 +580,39 @@ fn resolves_true_exits_threaded_through_the_body() {
 }
 
 #[test]
+fn reconstructs_breaks_out_of_repeat_loops() {
+    // repeat if a then break end b = 1 until c
+    //
+    // The `break` at ip2 jumps to ip7, right after the `until` condition. It
+    // must not be taken for a jump over an `else` block that ends there.
+    let source = decompile_frame(
+        1,
+        &[b"a", b"b", b"c"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 1),
+            s(Opcode::Jump, 4),
+            s(Opcode::PushInt, 1),
+            u(Opcode::SetGlobal, 1),
+            u(Opcode::GetGlobal, 2),
+            s(Opcode::JumpFalse, -7),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "repeat\n",
+            "    if a then\n",
+            "        break\n",
+            "    end\n",
+            "    b = 1\n",
+            "until c\n",
+        )
+    );
+}
+
+#[test]
 fn reconstructs_loops_at_the_start_of_a_repeat_body() {
     // repeat while a do b = 1 end until c
     //

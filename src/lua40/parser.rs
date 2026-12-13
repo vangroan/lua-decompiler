@@ -2094,43 +2094,47 @@ impl<'a> Parser<'a> {
             return Ok(body);
         }
 
-        let end = scope.end;
-        let (then_end, else_range, if_end) = if body <= exit && exit <= end {
-            // The instruction before the false exit may be the jump that
-            // skips the `else` block.
-            let escape = exit
-                .0
-                .checked_sub(1)
-                .map(Ip)
-                .filter(|&jump| jump >= body)
-                .and_then(|jump| match self.cfg.branch(jump) {
-                    Some(Branch::Jump { target }) => Some((jump, target)),
-                    _ => None,
-                });
-            match escape {
-                Some((jump, target)) if exit <= target && target <= end => {
-                    (jump, Some((exit, target)), target)
-                }
-                Some((jump, target)) if !self.is_break(target) => {
-                    match self.cfg.threaded_end(exit, end, target) {
-                        Some(else_end) => (jump, Some((exit, else_end)), else_end),
-                        None => (exit, None, exit),
-                    }
-                }
-                _ => (exit, None, exit),
+        // A `repeat` body is followed by the `until` condition, which ends at
+        // `scope.end`. No statement of the body can end there, so a jump to
+        // that point leaves the loop: it belongs to a `break`.
+        let end = match scope.until_head {
+            Some(_) => Ip(scope.end.0.saturating_sub(1)),
+            None => scope.end,
+        };
+        let Some(exit) = self.cfg.threaded_end(body, end, exit) else {
+            return if exit < body {
+                Error::new_parser(format!(
+                    "backward conditional branch to ip{exit} does not close an enclosing loop"
+                ))
+            } else {
+                Error::new_parser(format!(
+                    "conditional branch to ip{exit} leaves the enclosing block ending at ip{end}"
+                ))
             }
-        } else if let Some(then_end) = self.cfg.threaded_end(body, end, exit) {
-            (then_end, None, then_end)
-        } else if exit < body {
-            return Error::new_parser(format!(
-                "backward conditional branch to ip{exit} does not close an enclosing loop"
-            ))
             .into();
-        } else {
-            return Error::new_parser(format!(
-                "conditional branch to ip{exit} leaves the enclosing block ending at ip{end}"
-            ))
-            .into();
+        };
+        // The instruction before the false exit may be the jump that skips
+        // the `else` block.
+        let escape = exit
+            .0
+            .checked_sub(1)
+            .map(Ip)
+            .filter(|&jump| jump >= body)
+            .and_then(|jump| match self.cfg.branch(jump) {
+                Some(Branch::Jump { target }) => Some((jump, target)),
+                _ => None,
+            });
+        let (then_end, else_range, if_end) = match escape {
+            Some((jump, target)) if exit <= target && target <= end => {
+                (jump, Some((exit, target)), target)
+            }
+            Some((jump, target)) if !self.is_break(target) => {
+                match self.cfg.threaded_end(exit, end, target) {
+                    Some(else_end) => (jump, Some((exit, else_end)), else_end),
+                    None => (exit, None, exit),
+                }
+            }
+            _ => (exit, None, exit),
         };
 
         let then = self.parse_branch(body, then_end)?;
@@ -2168,17 +2172,29 @@ impl<'a> Parser<'a> {
     /// ```
     ///
     /// The conditional jumps of the outer loop's own `until` condition go to
-    /// the same head and must not be taken for an inner `repeat`. The last
-    /// of them ends the loop. An earlier one, such as `a` in
-    /// `until a and b`, starts a cluster that reaches that end.
+    /// the same head and must not be taken for an inner `repeat`, such as
+    /// those of both `b` and `c` in `until (a or b) and c`. The condition is
+    /// the longest one that exits to the head and the end of the loop.
     fn parse_loop_starting_repeat_body(&mut self, head: Ip, end: Ip) -> Result<Option<Ip>> {
-        let base = self.depth()?;
         let while_back = self.cfg.while_back_jump(head, end);
-        let repeat_back = self
-            .cfg
-            .repeat_back_jumps(head, end)
-            .filter(|&back| self.discover_until(back, base, head, end).is_none())
-            .max();
+        let mut repeat_back = None;
+        // The last conditional jump to the head belongs to the outer loop.
+        if self.cfg.repeat_back_jumps(head, end).count() > 1 {
+            let base = self.depth()?;
+            let until = (head.0..end.0)
+                .map(Ip)
+                .filter(|&ip| matches!(self.cfg.branch(ip), Some(Branch::Cond { .. })))
+                .find_map(|first| self.discover_until(first, base, head, end));
+            let until_start = match &until {
+                Some(Shape::Statement { atoms, .. }) => atoms.first().map(|atom| atom.jump),
+                _ => None,
+            };
+            repeat_back = self
+                .cfg
+                .repeat_back_jumps(head, end)
+                .filter(|&back| until_start.is_some_and(|start| back < start))
+                .max();
+        }
         self.parse_outermost_loop(head, while_back, repeat_back)
     }
 
