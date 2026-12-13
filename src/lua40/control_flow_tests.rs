@@ -214,6 +214,40 @@ fn reconstructs_short_circuit_and_comparison_values() {
 }
 
 #[test]
+fn reconstructs_values_that_mix_and_with_or() {
+    // x = a and b or c
+    // y = a < b and c or d
+    //
+    // The `or` discards a false `a` or comparison, so those jump to the last
+    // operand without keeping a value (JMPF, JMPGE), while the operand
+    // before the `or` keeps its value with JMPONT.
+    let source = decompile_frame(
+        2,
+        &[b"x", b"a", b"b", b"c", b"y", b"d"],
+        &[
+            u(Opcode::GetGlobal, 1),
+            s(Opcode::JumpFalse, 2),
+            u(Opcode::GetGlobal, 2),
+            s(Opcode::JumpOnTrue, 1),
+            u(Opcode::GetGlobal, 3),
+            u(Opcode::SetGlobal, 0),
+            u(Opcode::GetGlobal, 1),
+            u(Opcode::GetGlobal, 2),
+            s(Opcode::JumpGe, 2),
+            u(Opcode::GetGlobal, 3),
+            s(Opcode::JumpOnTrue, 1),
+            u(Opcode::GetGlobal, 5),
+            u(Opcode::SetGlobal, 4),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!("x = ((a and b) or c)\n", "y = (((a < b) and c) or d)\n")
+    );
+}
+
+#[test]
 fn reconstructs_while_loops_with_conditions_and_backward_exits() {
     // while a < 10 do a = a + 1 end
     // while a do if b then x = 1 end end

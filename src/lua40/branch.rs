@@ -41,12 +41,13 @@ pub(super) struct Atom {
     pub(super) jump: Ip,
     pub(super) test: Test,
     pub(super) target: Ip,
-    /// Whether the jump produces the boolean value `1` or `nil` of a value
-    /// cluster instead of reaching another atom.
+    /// Whether the jump is an `OP_JMPT` that produces the value `1` of a
+    /// value cluster instead of reaching another atom.
     ///
-    /// Such an `OP_JMPT` tests `x ~= nil` (`lcode.c` compiles `x ~= nil` to
+    /// Such a jump tests `x ~= nil` (`lcode.c` compiles `x ~= nil` to
     /// `OP_JMPT`), so the atom must be written as a comparison to keep the
-    /// value `1` instead of `x`.
+    /// value `1` instead of `x`. An `OP_JMPT` that produces `nil` is a plain
+    /// `not x`.
     pub(super) boolean_exit: bool,
 }
 
@@ -179,6 +180,16 @@ fn atom_at(cfg: &Cfg, jump: Ip) -> Option<Atom> {
 }
 
 /// Find the end of a nested value cluster whose first jump is `first`.
+///
+/// A nested cluster is an operand of its own, so control enters it only at
+/// its first atom. When a jump from outside lands between `first` and the
+/// end, the jump at `first` belongs to a larger cluster instead. In
+/// `b and c or d`, the atom `c` and the value `d` look like the cluster
+/// `c or d`, but the `and` also jumps to `d`:
+///
+/// ```text
+/// b; JMPF d; c; JMPONT end; d: d; end:
+/// ```
 fn value_end(cfg: &Cfg, first: Ip, base: u32) -> Option<Ip> {
     cfg.value_end_memo(first, base, || {
         let atoms = atom_chain(cfg, first, base)?;
@@ -188,6 +199,20 @@ fn value_end(cfg: &Cfg, first: Ip, base: u32) -> Option<Ip> {
                 Shape::Value { end, .. } => Some(end),
                 Shape::Statement { .. } => None,
             })
+            .filter(|&end| !is_entered_from_outside(cfg, first, end))
+    })
+}
+
+/// Check whether a jump outside `[first, end)` lands strictly between
+/// `first` and `end`.
+///
+/// Jumps to `end` itself do not count: the value-keeping jumps of an
+/// enclosing cluster may share its final position.
+fn is_entered_from_outside(cfg: &Cfg, first: Ip, end: Ip) -> bool {
+    (first.offset(1).0..end.0).any(|ip| {
+        cfg.incoming(Ip(ip))
+            .iter()
+            .any(|&source| source < first || source >= end)
     })
 }
 
@@ -333,7 +358,7 @@ fn value_shape(cfg: &Cfg, atoms: &[Atom], base: u32) -> Option<Shape> {
         } else {
             Label::At(fallthrough)
         };
-        atom.boolean_exit = atom.test == Test::True && matches!(target, Label::True | Label::False);
+        atom.boolean_exit = atom.test == Test::True && target == Label::True;
         let entry = (index > 0).then(|| entries[index - 1]);
         nodes.push(atom_node(index, atom, entry, target, next_label));
     }
