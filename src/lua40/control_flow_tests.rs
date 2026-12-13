@@ -407,6 +407,44 @@ fn separates_break_pops_merged_into_table_stores() {
 }
 
 #[test]
+fn separates_block_and_break_pops_merged_into_one_store() {
+    // for k, v in t do do local x = 1 t.x = x end break end
+    //
+    // The store at ip6 takes the pop of the block (1) and that of the
+    // `break`, which leaves the three loop locals (3), so B=7. The dead
+    // `OP_PUSHNIL 3` shows how many belong to the `break`.
+    let source = decompile_frame(
+        7,
+        &[b"t", b"x"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::LForPrep, 8),
+            s(Opcode::PushInt, 1),
+            u(Opcode::GetGlobal, 0),
+            u(Opcode::PushString, 1),
+            u(Opcode::GetLocal, 3),
+            ab(Opcode::SetTable, 3, 7),
+            s(Opcode::Jump, 2),
+            u(Opcode::PushNil, 3),
+            s(Opcode::LForLoop, -8),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "for a, b in t do\n",
+            "    do\n",
+            "        local c = 1\n",
+            "        t.x = c\n",
+            "    end\n",
+            "    break\n",
+            "end\n",
+        )
+    );
+}
+
+#[test]
 fn separates_break_pops_merged_into_multiple_assignments() {
     // while a do local t = b if t then t.x, a = 1, 2 break end end
     //

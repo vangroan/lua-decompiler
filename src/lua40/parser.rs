@@ -1335,10 +1335,24 @@ impl<'a> Parser<'a> {
     /// `luaK_code2` in `lcode.c` merges any `OP_POP` right after an
     /// `OP_SETTABLE` into its `B` operand. Like a separate `OP_POP`, it
     /// removes the locals of a block that ends, or belongs to a `break`.
+    ///
+    /// Several pops may be merged into one store. The pops of nested blocks
+    /// that end together are treated as one block, which compiles the same.
+    /// In `do local x = 1 t.x = x end break`, the pop of the block comes
+    /// first, and the dead `OP_PUSHNIL n` of the `break` tells its share.
     fn parse_merged_pop(&mut self, store: Ip, count: u32, mode: Mode) -> Result<Ip> {
         if count > 0 {
-            if let Some(next) = self.parse_break_after_pop(store, count, mode)? {
-                return Ok(next);
+            let break_pops = self
+                .break_pops_after(store, mode)
+                .map(|(break_pops, _)| break_pops)
+                .filter(|&break_pops| break_pops <= count);
+            if let Some(break_pops) = break_pops {
+                if break_pops < count {
+                    self.parse_pop(store, count - break_pops, mode)?;
+                }
+                if let Some(next) = self.parse_break_after_pop(store, break_pops, mode)? {
+                    return Ok(next);
+                }
             }
             self.parse_pop(store, count, mode)?;
         }
@@ -1880,33 +1894,38 @@ impl<'a> Parser<'a> {
         Ok(if popped > 0 { next.offset(1) } else { next })
     }
 
-    /// Check whether the jump at `jump` is followed by the dead
-    /// `OP_PUSHNIL n` of a `break` that popped `popped` locals.
+    /// Find the number of locals popped by the `break` right after `ip`, if
+    /// there is one that pops locals, and its jump target.
     ///
-    /// Without it, a pop before the jump ended a block of its own, as in
-    /// `do local x = 1 end break`.
-    fn restores_popped_locals(&self, jump: Ip, popped: u32, scope: Scope) -> bool {
-        let restore = jump.offset(1);
-        restore < scope.end
-            && matches!(self.cfg.op(restore), Some(Op::PushNil { count }) if *count == popped)
+    /// The instruction at `ip` does the popping: an `OP_POP n`, or an
+    /// `OP_SETTABLE` that the `OP_POP n` was merged into. The dead
+    /// `OP_PUSHNIL n` after the jump gives the number. Without it, the pop
+    /// ended a block of its own, as in `do local x = 1 end break`.
+    ///
+    /// A jump at the end of the block is not a `break` either: it closes or
+    /// skips part of the enclosing statement, and the pop before it removes
+    /// the block's own locals.
+    fn break_pops_after(&self, ip: Ip, mode: Mode) -> Option<(u32, Ip)> {
+        let Mode::Block(scope) = mode else {
+            return None;
+        };
+        let (jump, restore) = (ip.offset(1), ip.offset(2));
+        match (self.cfg.branch(jump), self.cfg.op(restore)) {
+            (Some(Branch::Jump { target }), Some(Op::PushNil { count }))
+                if restore < scope.end && self.is_break(target) =>
+            {
+                Some((*count, target))
+            }
+            _ => None,
+        }
     }
 
-    /// Parse the `break` right after `ip`, if there is one, where the
-    /// instruction at `ip` pops `popped` values for it: an `OP_POP n`, or an
-    /// `OP_SETTABLE` that the `OP_POP n` was merged into.
-    ///
-    /// A jump at the end of the block is not a `break`: it closes or skips
-    /// part of the enclosing statement, and the pop before it removes the
-    /// block's own locals. The pop also belongs to a block when the dead
-    /// `OP_PUSHNIL n` after the jump is missing.
+    /// Parse the `break` right after the `OP_POP popped` at `ip`, if the pop
+    /// belongs to one (see [`Self::break_pops_after`]).
     fn parse_break_after_pop(&mut self, ip: Ip, popped: u32, mode: Mode) -> Result<Option<Ip>> {
-        let jump = ip.offset(1);
-        match (mode, self.cfg.branch(jump)) {
-            (Mode::Block(scope), Some(Branch::Jump { target }))
-                if jump < scope.end
-                    && self.is_break(target)
-                    && self.restores_popped_locals(jump, popped, scope) =>
-            {
+        match self.break_pops_after(ip, mode) {
+            Some((count, target)) if count == popped => {
+                let jump = ip.offset(1);
                 self.parse_break(jump, target, mode, popped)
                     .map(Some)
                     .map_err(|error| error.at(self.location(jump)))
