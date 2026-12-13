@@ -1942,7 +1942,21 @@ impl<'a> Parser<'a> {
             .checked_sub(operands)
             .filter(|&base| base >= self.local_end)
             .ok_or_else(err_stack_underflow)?;
-        match branch::discover(&self.cfg, ip, base)? {
+        // The `until` condition of the enclosing loop is recognized by its
+        // exits, before the same jumps can be read as an `if`.
+        let until = match mode {
+            Mode::Block(Scope {
+                end,
+                until_head: Some(head),
+                ..
+            }) => self.discover_until(ip, base, head, end),
+            _ => None,
+        };
+        let shape = match until {
+            Some(shape) => shape,
+            None => branch::discover(&self.cfg, ip, base)?,
+        };
+        match shape {
             Shape::Value {
                 atoms,
                 tree,
@@ -2159,19 +2173,21 @@ impl<'a> Parser<'a> {
     /// `until a and b`, starts a cluster that reaches that end.
     fn parse_loop_starting_repeat_body(&mut self, head: Ip, end: Ip) -> Result<Option<Ip>> {
         let base = self.depth()?;
-        let closes_outer_loop = |jump: Ip| {
-            matches!(
-                branch::discover(&self.cfg, jump, base),
-                Ok(Shape::Statement { body, exit, .. }) if body == end && exit == head
-            )
-        };
         let while_back = self.cfg.while_back_jump(head, end);
         let repeat_back = self
             .cfg
             .repeat_back_jumps(head, end)
-            .filter(|&back| !closes_outer_loop(back))
+            .filter(|&back| self.discover_until(back, base, head, end).is_none())
             .max();
         self.parse_outermost_loop(head, while_back, repeat_back)
+    }
+
+    /// Discover the `until` condition of the `repeat` loop in `[head, end)`,
+    /// if the condition starting with the jump at `first` is one.
+    fn discover_until(&self, first: Ip, base: u32, head: Ip, end: Ip) -> Option<Shape> {
+        branch::discover_condition(&self.cfg, first, base, |body, exit| {
+            body == end && exit == head
+        })
     }
 
     /// Parse the loop at `head` that closes last, given the last backward
@@ -2206,17 +2222,16 @@ impl<'a> Parser<'a> {
         let exit = back.offset(1);
         let condition = branch::first_atom(&self.cfg, head, base)
             .filter(|&jump| jump < back)
-            .and_then(|jump| branch::discover(&self.cfg, jump, base).ok())
+            .and_then(|jump| {
+                branch::discover_condition(&self.cfg, jump, base, |body, false_exit| {
+                    body <= back && self.cfg.chain_reaches(exit, false_exit)
+                })
+            })
             .and_then(|shape| match shape {
                 Shape::Statement {
-                    atoms,
-                    tree,
-                    body,
-                    exit: false_exit,
-                } if body <= back && self.cfg.chain_reaches(exit, false_exit) => {
-                    Some((atoms, tree, body))
-                }
-                _ => None,
+                    atoms, tree, body, ..
+                } => Some((atoms, tree, body)),
+                Shape::Value { .. } => None,
             });
         let (cond, body_start, skip_loop_head) = match condition {
             Some((atoms, tree, body)) => {
