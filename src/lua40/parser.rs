@@ -498,7 +498,7 @@ impl<'a> Parser<'a> {
             Op::SetTable {
                 table_offset,
                 pop_count,
-            } => self.parse_set_table(ip, *table_offset, *pop_count),
+            } => return self.parse_set_table(ip, *table_offset, *pop_count, mode),
             Op::SetList { block_index, count } => self.parse_set_list(*block_index, *count),
             Op::SetMap { count } => self.parse_set_map(*count),
             Op::Add => self.parse_binary_op(ip, BinOp::Add),
@@ -1192,11 +1192,17 @@ impl<'a> Parser<'a> {
     /// `t[i] = v` where `t` is at stack position `top - A`.
     ///
     /// An assignment statement `t[i] = v` emits `A = 3, B = 3`; the compiler
-    /// merges a following `OP_POP n` into `B = 3 + n`. Values between the key
-    /// and `v` (`A > 3`) only occur in multiple assignments such as
-    /// `t.x, y = 1, 2`, which need statement-level analysis that is not
-    /// implemented yet.
-    fn parse_set_table(&mut self, ip: Ip, table_offset: u32, pop_count: u32) -> Result<()> {
+    /// merges a following `OP_POP n` into `B = 3 + n` (see
+    /// [`Self::parse_merged_pop`]). Values between the key and `v` (`A > 3`)
+    /// only occur in multiple assignments such as `t.x, y = 1, 2`, which
+    /// [`Self::parse_multiple_assignment`] parses.
+    fn parse_set_table(
+        &mut self,
+        ip: Ip,
+        table_offset: u32,
+        pop_count: u32,
+        mode: Mode,
+    ) -> Result<Ip> {
         if table_offset != 3 {
             return Error::new_parser(format!(
                 "SETTABLE with the table {table_offset} slots below the top \
@@ -1220,10 +1226,24 @@ impl<'a> Parser<'a> {
             ip,
             Node::Stmt(assignment(Var::Index(Box::new(Index { table, key })), rhs)),
         )?;
-        match pop_count - 3 {
-            0 => Ok(()),
-            extra => self.parse_pop(ip, extra),
+        self.parse_merged_pop(ip, pop_count - 3, mode)
+    }
+
+    /// Parse the `OP_POP` of `count` values that the compiler merged into
+    /// the `OP_SETTABLE` at `store`, if `count` is not zero, and return the
+    /// instruction to continue at.
+    ///
+    /// `luaK_code2` in `lcode.c` merges any `OP_POP` right after an
+    /// `OP_SETTABLE` into its `B` operand. Like a separate `OP_POP`, it
+    /// removes the locals of a block that ends, or belongs to a `break`.
+    fn parse_merged_pop(&mut self, store: Ip, count: u32, mode: Mode) -> Result<Ip> {
+        if count > 0 {
+            if let Some(next) = self.parse_break_after_pop(store, count, mode)? {
+                return Ok(next);
+            }
+            self.parse_pop(store, count)?;
         }
+        Ok(store.offset(1))
     }
 
     /// `OP_SETLIST A B`: `t v_1..v_B -> t`, storing `t[A * FPF + i] = v_i`
@@ -1299,7 +1319,8 @@ impl<'a> Parser<'a> {
     /// the table and key of each of the `k` indexed targets below as
     /// garbage, so its `A` is `2 * (indexed targets after it) + j + 2` for
     /// target `v_j`. The `OP_POP 2k` that removes the garbage is merged
-    /// into the last store when that is a table store.
+    /// into the last store when that is a table store, and so is an
+    /// `OP_POP` after the statement (see [`Self::parse_merged_pop`]).
     ///
     /// Statements push before they store, so consecutive stores are always
     /// one statement. A single store without surplus values is left to the
@@ -1343,6 +1364,7 @@ impl<'a> Parser<'a> {
 
         // Check the table stores' operands, and find the garbage `OP_POP`.
         let mut garbage_seen = 0;
+        let mut merged_pop = None;
         for (index, (store_ip, op)) in stores.iter().enumerate() {
             let Op::SetTable {
                 table_offset,
@@ -1353,12 +1375,15 @@ impl<'a> Parser<'a> {
             };
             let position = target_count - u32::try_from(index).unwrap_or(u32::MAX);
             let expected_offset = garbage_seen + position + 2;
-            let expected_pops = if index + 1 == stores.len() {
-                1 + garbage
-            } else {
-                1
-            };
-            if (*table_offset, *pop_count) != (expected_offset, expected_pops) {
+            let is_last = index + 1 == stores.len();
+            let expected_pops = if is_last { 1 + garbage } else { 1 };
+            let extra_pops = pop_count.checked_sub(expected_pops);
+            if is_last {
+                merged_pop = extra_pops.map(|count| (*store_ip, count));
+            }
+            if *table_offset != expected_offset
+                || !extra_pops.is_some_and(|extra| extra == 0 || is_last)
+            {
                 return Error::new_parser(format!(
                     "SETTABLE A={table_offset} B={pop_count} at ip{store_ip} does not store \
                      target {position} of a {target_count}-target assignment \
@@ -1443,7 +1468,12 @@ impl<'a> Parser<'a> {
             ip,
             Node::Stmt(Stmt::Assign(Box::new(Assign { targets, values }))),
         )?;
-        Ok(Some(next))
+        match merged_pop {
+            Some((store, count)) => self
+                .parse_merged_pop(store, count, Mode::Block(scope))
+                .map(Some),
+            None => Ok(Some(next)),
+        }
     }
 
     /// Borrow the constructor on top of the operand stack.
@@ -1721,8 +1751,8 @@ impl<'a> Parser<'a> {
     ///
     /// Other unconditional jumps are consumed by the constructs they belong
     /// to. `breakstat` pops the locals of the blocks being left with an
-    /// `OP_POP n` before the jump (parsed by [`Self::parse_break_after_pop`])
-    /// and pushes `n` dead `nil`s after it to keep the compiler's stack
+    /// `OP_POP n` before the jump, possibly merged into an `OP_SETTABLE`
+    /// (parsed by [`Self::parse_break_after_pop`]), and pushes `n` dead `nil`s after it to keep the compiler's stack
     /// count; neither changes the stack of the code that follows.
     fn parse_break(&mut self, ip: Ip, target: Ip, mode: Mode, popped: u32) -> Result<Ip> {
         let Mode::Block(scope) = mode else {
@@ -1742,14 +1772,23 @@ impl<'a> Parser<'a> {
         Ok(if restores { next.offset(1) } else { next })
     }
 
-    /// `OP_POP n` followed by a `break`: the pop belongs to the `break`.
+    /// Parse the `break` right after `ip`, if there is one, where the
+    /// instruction at `ip` pops `popped` values for it: an `OP_POP n`, or an
+    /// `OP_SETTABLE` that the `OP_POP n` was merged into.
+    ///
+    /// A jump at the end of the block is not a `break`: it closes or skips
+    /// part of the enclosing statement, and the pop before it removes the
+    /// block's own locals.
     fn parse_break_after_pop(&mut self, ip: Ip, popped: u32, mode: Mode) -> Result<Option<Ip>> {
         let jump = ip.offset(1);
         match (mode, self.cfg.branch(jump)) {
-            (Mode::Block(_), Some(Branch::Jump { target })) if self.is_break(target) => self
-                .parse_break(jump, target, mode, popped)
-                .map(Some)
-                .map_err(|error| error.at(self.location(jump))),
+            (Mode::Block(scope), Some(Branch::Jump { target }))
+                if jump < scope.end && self.is_break(target) =>
+            {
+                self.parse_break(jump, target, mode, popped)
+                    .map(Some)
+                    .map_err(|error| error.at(self.location(jump)))
+            }
             _ => Ok(None),
         }
     }

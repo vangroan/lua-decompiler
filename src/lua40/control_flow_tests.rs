@@ -361,6 +361,94 @@ fn keeps_block_locals_across_break_stack_adjustments() {
 }
 
 #[test]
+fn separates_break_pops_merged_into_table_stores() {
+    // while a do local t = b if t then t.x = 1 break end t.x = 2 end
+    //
+    // The compiler merges the `OP_POP 1` of the `break` into the store at
+    // ip8 (B=4), so only the jump and the dead `nil` after it show that the
+    // local stays active. The store at ip14 takes the pop at the end of the
+    // loop body, where the local does go out of scope.
+    let source = decompile_frame(
+        4,
+        &[b"a", b"b", b"x"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 14),
+            u(Opcode::GetGlobal, 1),
+            u(Opcode::GetLocal, 0),
+            s(Opcode::JumpFalse, 6),
+            u(Opcode::GetLocal, 0),
+            u(Opcode::PushString, 2),
+            s(Opcode::PushInt, 1),
+            ab(Opcode::SetTable, 3, 4),
+            s(Opcode::Jump, 6),
+            u(Opcode::PushNil, 1),
+            u(Opcode::GetLocal, 0),
+            u(Opcode::PushString, 2),
+            s(Opcode::PushInt, 2),
+            ab(Opcode::SetTable, 3, 4),
+            s(Opcode::Jump, -16),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "while a do\n",
+            "    local c = b\n",
+            "    if c then\n",
+            "        c.x = 1\n",
+            "        break\n",
+            "    end\n",
+            "    c.x = 2\n",
+            "end\n",
+        )
+    );
+}
+
+#[test]
+fn separates_break_pops_merged_into_multiple_assignments() {
+    // while a do local t = b if t then t.x, a = 1, 2 break end end
+    //
+    // The store at ip10 already pops its value and the target's table and
+    // key (B=3), and the `break` adds one more (B=4).
+    let source = decompile_frame(
+        5,
+        &[b"a", b"b", b"x"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 13),
+            u(Opcode::GetGlobal, 1),
+            u(Opcode::GetLocal, 0),
+            s(Opcode::JumpFalse, 8),
+            u(Opcode::GetLocal, 0),
+            u(Opcode::PushString, 2),
+            s(Opcode::PushInt, 1),
+            s(Opcode::PushInt, 2),
+            u(Opcode::SetGlobal, 0),
+            ab(Opcode::SetTable, 3, 4),
+            s(Opcode::Jump, 3),
+            u(Opcode::PushNil, 1),
+            u(Opcode::Pop, 1),
+            s(Opcode::Jump, -15),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "while a do\n",
+            "    local c = b\n",
+            "    if c then\n",
+            "        c.x, a = 1, 2\n",
+            "        break\n",
+            "    end\n",
+            "end\n",
+        )
+    );
+}
+
+#[test]
 fn reconstructs_repeat_until_loops() {
     // repeat a = a + 1 until a > 10
     //
