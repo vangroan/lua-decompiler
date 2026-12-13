@@ -16,7 +16,8 @@
 //!
 //! The compiler is `target/{release,debug}/luac40`, or the path in the
 //! `LUAC40` environment variable. The corpus test also needs the local game
-//! scripts under `data/aquanox`, which are not committed.
+//! scripts under `data/aquanox`, which are not committed. The test suite
+//! that comes with Lua 4.0 is in `vendor/lua40/test`.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -349,6 +350,41 @@ fn assert_no_mismatches(mismatches: &[Mismatch], checked: usize) {
     );
 }
 
+/// Compile `source`, decompile it, and check that the result compiles back
+/// to the same bytecode. `name` identifies the source in failure reports.
+fn round_trip_source(
+    luac: &Luac,
+    name: &str,
+    source: &str,
+    strip: bool,
+) -> Result<(), Box<Mismatch>> {
+    let original = decode(
+        &luac
+            .compile(source, strip)
+            .unwrap_or_else(|error| panic!("{name} should compile: {error}")),
+    );
+    let mismatch = |source: String, reason: String| {
+        Box::new(Mismatch {
+            location: format!("{name} (stripped: {strip})"),
+            source,
+            reason,
+        })
+    };
+    let decompiled = decompile(&original)
+        .map_err(|error| mismatch(source.to_owned(), format!("does not decompile: {error}")))?
+        .body;
+    let chunk = match luac.compile(&decompiled, strip) {
+        Ok(chunk) => chunk,
+        Err(error) => return Err(mismatch(decompiled, format!("does not compile: {error}"))),
+    };
+    let expected = Bytecode::of(&original);
+    let actual = Bytecode::of(&decode(&chunk));
+    if expected != actual {
+        return Err(mismatch(decompiled, expected.describe_difference(&actual)));
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "needs the luac40 compiler: cargo build -p luac40 --release"]
 fn round_trip_fixtures() {
@@ -359,42 +395,81 @@ fn round_trip_fixtures() {
         // With debug information the decompiler uses the original local
         // names; without it, generated ones.
         for strip in [false, true] {
-            let location = format!("{fixture:?} (stripped: {strip})");
-            let original = decode(
-                &luac
-                    .compile(fixture, strip)
-                    .unwrap_or_else(|error| panic!("fixture {fixture:?} should compile: {error}")),
-            );
             checked += 1;
-            let source = match decompile(&original) {
-                Ok(decompiled) => decompiled.body,
-                Err(error) => {
-                    mismatches.push(Mismatch {
-                        location,
-                        source: fixture.to_owned(),
-                        reason: format!("does not decompile: {error}"),
-                    });
-                    continue;
-                }
-            };
-            let reason = match luac.compile(&source, strip) {
-                Err(error) => format!("does not compile: {error}"),
-                Ok(chunk) => {
-                    let expected = Bytecode::of(&original);
-                    let actual = Bytecode::of(&decode(&chunk));
-                    if expected == actual {
-                        continue;
-                    }
-                    expected.describe_difference(&actual)
-                }
-            };
-            mismatches.push(Mismatch {
-                location,
-                source,
-                reason,
-            });
+            if let Err(mismatch) = round_trip_source(&luac, &format!("{fixture:?}"), fixture, strip)
+            {
+                mismatches.push(*mismatch);
+            }
         }
     }
+    assert_no_mismatches(&mismatches, checked);
+}
+
+/// Scripts of the Lua 4.0 test suite that do not survive a round trip yet,
+/// as paths under `vendor/lua40/test` with a part of the expected reason.
+///
+/// `round_trip_lua_test_suite` fails when one of them starts to pass or
+/// fails in another way, so that this list stays accurate.
+const SUITE_KNOWN_FAILURES: [(&str, &str); 1] = [
+    // A `for` loop ends an `if` branch that is followed by `else`. The
+    // compiler threads the exit of its OP_LFORPREP through the jump over the
+    // `else` block, which the parser does not recognize.
+    ("save.lua", "loop preparation jumps to"),
+];
+
+/// Round trip every script of the test suite that comes with Lua 4.0.
+#[test]
+#[ignore = "needs the luac40 compiler: cargo build -p luac40 --release"]
+fn round_trip_lua_test_suite() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/lua40/test");
+    let luac = Luac::locate();
+    let scripts = find_files(&root, "lua");
+    assert!(!scripts.is_empty(), "no scripts under {}", root.display());
+
+    let mut names = Vec::new();
+    let mut mismatches = Vec::new();
+    let mut checked = 0;
+    for path in &scripts {
+        let source = fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+        let name = path
+            .strip_prefix(&root)
+            .unwrap_or(path)
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let known_failure = SUITE_KNOWN_FAILURES
+            .iter()
+            .find(|(script, _)| *script == name)
+            .map(|(_, reason)| *reason);
+        for strip in [false, true] {
+            checked += 1;
+            match (
+                round_trip_source(&luac, &name, &source, strip),
+                known_failure,
+            ) {
+                (Ok(()), None) => {}
+                (Err(mismatch), Some(reason)) if mismatch.reason.contains(reason) => {}
+                (Err(mismatch), _) => mismatches.push(*mismatch),
+                (Ok(()), Some(_)) => panic!(
+                    "{name} (stripped: {strip}) now survives its round trip: \
+                     remove it from SUITE_KNOWN_FAILURES"
+                ),
+            }
+        }
+        names.push(name);
+    }
+    for (script, _) in SUITE_KNOWN_FAILURES {
+        assert!(
+            names.iter().any(|name| name == script),
+            "{script} in SUITE_KNOWN_FAILURES is not in the test suite"
+        );
+    }
+    println!(
+        "round trip: {} scripts of the Lua 4.0 test suite, {} known failures",
+        scripts.len(),
+        SUITE_KNOWN_FAILURES.len()
+    );
     assert_no_mismatches(&mismatches, checked);
 }
 
@@ -515,9 +590,9 @@ fn compare(
     });
 }
 
-/// Find the compiled chunks (`.sco`) under `root`, in a stable order.
-fn find_chunks(root: &Path) -> Vec<PathBuf> {
-    let mut chunks = Vec::new();
+/// Find the files with the given extension under `root`, in a stable order.
+fn find_files(root: &Path, extension: &str) -> Vec<PathBuf> {
+    let mut files = Vec::new();
     let mut directories = vec![root.to_path_buf()];
     while let Some(directory) = directories.pop() {
         let entries = fs::read_dir(&directory)
@@ -526,13 +601,13 @@ fn find_chunks(root: &Path) -> Vec<PathBuf> {
             let path = entry.expect("directory entry should be readable").path();
             if path.is_dir() {
                 directories.push(path);
-            } else if path.extension().is_some_and(|extension| extension == "sco") {
-                chunks.push(path);
+            } else if path.extension().is_some_and(|found| found == extension) {
+                files.push(path);
             }
         }
     }
-    chunks.sort();
-    chunks
+    files.sort();
+    files
 }
 
 #[test]
@@ -547,7 +622,7 @@ fn round_trip_corpus() {
     let luac = Luac::locate();
     let mut mismatches = Vec::new();
     let (mut checked, mut skipped, mut covered, mut total) = (0, 0, 0, 0);
-    for path in find_chunks(&root) {
+    for path in find_files(&root, "sco") {
         let chunk = fs::read(&path)
             .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
         let main = decode(&chunk);
