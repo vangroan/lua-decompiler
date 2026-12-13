@@ -508,6 +508,187 @@ fn reconstructs_repeat_until_loops() {
 }
 
 #[test]
+fn resolves_true_exits_threaded_through_the_body() {
+    // if z then repeat f() until a or b else g() end
+    //
+    // When `a` is true, the loop exits to ip8. That is the OP_JMP over the
+    // `else` block, so the jump at ip5 goes straight to its target, ip11.
+    let source = decompile_frame(
+        1,
+        &[b"z", b"f", b"a", b"b", b"g"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 7),
+            u(Opcode::GetGlobal, 1),
+            ab(Opcode::Call, 0, 0),
+            u(Opcode::GetGlobal, 2),
+            s(Opcode::JumpTrue, 5),
+            u(Opcode::GetGlobal, 3),
+            s(Opcode::JumpFalse, -6),
+            s(Opcode::Jump, 2),
+            u(Opcode::GetGlobal, 4),
+            ab(Opcode::Call, 0, 0),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "if z then\n",
+            "    repeat\n",
+            "        f()\n",
+            "    until a or b\n",
+            "else\n",
+            "    g()\n",
+            "end\n",
+        )
+    );
+
+    // while 1 do f() if a or b then break end g() end
+    //
+    // The body of the `if` is the OP_JMP of the `break`, so the jump at ip3
+    // leaves the loop directly.
+    let source = decompile_frame(
+        1,
+        &[b"f", b"a", b"b", b"g"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            ab(Opcode::Call, 0, 0),
+            u(Opcode::GetGlobal, 1),
+            s(Opcode::JumpTrue, 6),
+            u(Opcode::GetGlobal, 2),
+            s(Opcode::JumpFalse, 1),
+            s(Opcode::Jump, 3),
+            u(Opcode::GetGlobal, 3),
+            ab(Opcode::Call, 0, 0),
+            s(Opcode::Jump, -10),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "while 1 do\n",
+            "    f()\n",
+            "    if a or b then\n",
+            "        break\n",
+            "    end\n",
+            "    g()\n",
+            "end\n",
+        )
+    );
+}
+
+#[test]
+fn reconstructs_breaks_out_of_repeat_loops() {
+    // repeat if a then break end b = 1 until c
+    //
+    // The `break` at ip2 jumps to ip7, right after the `until` condition. It
+    // must not be taken for a jump over an `else` block that ends there.
+    let source = decompile_frame(
+        1,
+        &[b"a", b"b", b"c"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 1),
+            s(Opcode::Jump, 4),
+            s(Opcode::PushInt, 1),
+            u(Opcode::SetGlobal, 1),
+            u(Opcode::GetGlobal, 2),
+            s(Opcode::JumpFalse, -7),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "repeat\n",
+            "    if a then\n",
+            "        break\n",
+            "    end\n",
+            "    b = 1\n",
+            "until c\n",
+        )
+    );
+}
+
+#[test]
+fn wraps_breaks_and_returns_before_other_statements_in_blocks() {
+    // while a do do break end g() end
+    // do return 1 end g()
+    //
+    // Nothing in the bytecode shows the blocks, but Lua 4.0 only allows
+    // `break` and `return` at the end of one.
+    let source = decompile_frame(
+        1,
+        &[b"a", b"g"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 4),
+            s(Opcode::Jump, 3),
+            u(Opcode::GetGlobal, 1),
+            ab(Opcode::Call, 0, 0),
+            s(Opcode::Jump, -6),
+            s(Opcode::PushInt, 1),
+            u(Opcode::Return, 0),
+            u(Opcode::GetGlobal, 1),
+            ab(Opcode::Call, 0, 0),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "while a do\n",
+            "    do\n",
+            "        break\n",
+            "    end\n",
+            "    g()\n",
+            "end\n",
+            "do\n",
+            "    return 1\n",
+            "end\n",
+            "g()\n",
+        )
+    );
+}
+
+#[test]
+fn separates_the_nil_of_a_break_from_a_following_declaration() {
+    // while a do local t = 1 do break end local x end
+    //
+    // The dead nil of the `break` and the value of `x` share one
+    // `OP_PUSHNIL 2`, so `t` stays active and is popped along with `x`.
+    let source = decompile_frame(
+        2,
+        &[b"a"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 6),
+            s(Opcode::PushInt, 1),
+            u(Opcode::Pop, 1),
+            s(Opcode::Jump, 3),
+            u(Opcode::PushNil, 2),
+            u(Opcode::Pop, 2),
+            s(Opcode::Jump, -8),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "while a do\n",
+            "    local b = 1\n",
+            "    do\n",
+            "        break\n",
+            "    end\n",
+            "    local c = nil\n",
+            "end\n",
+        )
+    );
+}
+
+#[test]
 fn reconstructs_loops_at_the_start_of_a_repeat_body() {
     // repeat while a do b = 1 end until c
     //

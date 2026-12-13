@@ -1022,7 +1022,7 @@ impl<'a> Parser<'a> {
 
         let nodes = self.take_nodes(first, ip)?;
         self.unbind_locals(count);
-        self.emit_node(first.ip, Node::Stmt(Stmt::Block(Block { nodes })))
+        self.emit_node(first.ip, Node::Stmt(Stmt::Block(block_of(nodes))))
     }
 
     fn parse_binary_op(&mut self, ip: Ip, op: BinOp) -> Result<()> {
@@ -1344,8 +1344,7 @@ impl<'a> Parser<'a> {
         if count > 0 {
             let break_pops = self
                 .break_pops_after(store, mode)
-                .map(|(break_pops, _)| break_pops)
-                .filter(|&break_pops| break_pops <= count);
+                .map(|(break_pops, _)| break_pops.min(count));
             if let Some(break_pops) = break_pops {
                 if break_pops < count {
                     self.parse_pop(store, count - break_pops, mode)?;
@@ -1811,14 +1810,15 @@ impl<'a> Parser<'a> {
         self.promote_stack_locals(top, ip)
     }
 
-    /// Collect the statements emitted in `[start, end)` into a block.
+    /// Collect the statements emitted in `[start, end)` into a block (see
+    /// [`block_of`]).
     fn collect_block(&mut self, start: Ip, end: Ip) -> Block {
         let nodes = self
             .nodes
             .get_mut(start.as_usize()..end.as_usize())
             .map(|slots| slots.iter_mut().flat_map(std::mem::take).collect())
             .unwrap_or_default();
-        Block { nodes }
+        block_of(nodes)
     }
 
     /// Parse a nested block in `[start, end)` and check that it leaves the
@@ -1922,13 +1922,22 @@ impl<'a> Parser<'a> {
 
     /// Parse the `break` right after the `OP_POP popped` at `ip`, if the pop
     /// belongs to one (see [`Self::break_pops_after`]).
+    ///
+    /// The compiler merges an `OP_PUSHNIL` into one just before it. The dead
+    /// `OP_PUSHNIL` of the `break` can therefore push more than `popped`
+    /// values: `do break end local x` adds one. The rest are the values of
+    /// the next statement.
     fn parse_break_after_pop(&mut self, ip: Ip, popped: u32, mode: Mode) -> Result<Option<Ip>> {
         match self.break_pops_after(ip, mode) {
-            Some((count, target)) if count == popped => {
+            Some((count, target)) if count >= popped => {
                 let jump = ip.offset(1);
-                self.parse_break(jump, target, mode, popped)
-                    .map(Some)
-                    .map_err(|error| error.at(self.location(jump)))
+                let next = self
+                    .parse_break(jump, target, mode, popped)
+                    .map_err(|error| error.at(self.location(jump)))?;
+                if count > popped {
+                    self.parse_push_nil(jump.offset(1), count - popped)?;
+                }
+                Ok(Some(next))
             }
             _ => Ok(None),
         }
@@ -1942,7 +1951,21 @@ impl<'a> Parser<'a> {
             .checked_sub(operands)
             .filter(|&base| base >= self.local_end)
             .ok_or_else(err_stack_underflow)?;
-        match branch::discover(&self.cfg, ip, base)? {
+        // The `until` condition of the enclosing loop is recognized by its
+        // exits, before the same jumps can be read as an `if`.
+        let until = match mode {
+            Mode::Block(Scope {
+                end,
+                until_head: Some(head),
+                ..
+            }) => self.discover_until(ip, base, head, end),
+            _ => None,
+        };
+        let shape = match until {
+            Some(shape) => shape,
+            None => branch::discover(&self.cfg, ip, base)?,
+        };
+        match shape {
             Shape::Value {
                 atoms,
                 tree,
@@ -2080,43 +2103,47 @@ impl<'a> Parser<'a> {
             return Ok(body);
         }
 
-        let end = scope.end;
-        let (then_end, else_range, if_end) = if body <= exit && exit <= end {
-            // The instruction before the false exit may be the jump that
-            // skips the `else` block.
-            let escape = exit
-                .0
-                .checked_sub(1)
-                .map(Ip)
-                .filter(|&jump| jump >= body)
-                .and_then(|jump| match self.cfg.branch(jump) {
-                    Some(Branch::Jump { target }) => Some((jump, target)),
-                    _ => None,
-                });
-            match escape {
-                Some((jump, target)) if exit <= target && target <= end => {
-                    (jump, Some((exit, target)), target)
-                }
-                Some((jump, target)) if !self.is_break(target) => {
-                    match self.cfg.threaded_end(exit, end, target) {
-                        Some(else_end) => (jump, Some((exit, else_end)), else_end),
-                        None => (exit, None, exit),
-                    }
-                }
-                _ => (exit, None, exit),
+        // A `repeat` body is followed by the `until` condition, which ends at
+        // `scope.end`. No statement of the body can end there, so a jump to
+        // that point leaves the loop: it belongs to a `break`.
+        let end = match scope.until_head {
+            Some(_) => Ip(scope.end.0.saturating_sub(1)),
+            None => scope.end,
+        };
+        let Some(exit) = self.cfg.threaded_end(body, end, exit) else {
+            return if exit < body {
+                Error::new_parser(format!(
+                    "backward conditional branch to ip{exit} does not close an enclosing loop"
+                ))
+            } else {
+                Error::new_parser(format!(
+                    "conditional branch to ip{exit} leaves the enclosing block ending at ip{end}"
+                ))
             }
-        } else if let Some(then_end) = self.cfg.threaded_end(body, end, exit) {
-            (then_end, None, then_end)
-        } else if exit < body {
-            return Error::new_parser(format!(
-                "backward conditional branch to ip{exit} does not close an enclosing loop"
-            ))
             .into();
-        } else {
-            return Error::new_parser(format!(
-                "conditional branch to ip{exit} leaves the enclosing block ending at ip{end}"
-            ))
-            .into();
+        };
+        // The instruction before the false exit may be the jump that skips
+        // the `else` block.
+        let escape = exit
+            .0
+            .checked_sub(1)
+            .map(Ip)
+            .filter(|&jump| jump >= body)
+            .and_then(|jump| match self.cfg.branch(jump) {
+                Some(Branch::Jump { target }) => Some((jump, target)),
+                _ => None,
+            });
+        let (then_end, else_range, if_end) = match escape {
+            Some((jump, target)) if exit <= target && target <= end => {
+                (jump, Some((exit, target)), target)
+            }
+            Some((jump, target)) if !self.is_break(target) => {
+                match self.cfg.threaded_end(exit, end, target) {
+                    Some(else_end) => (jump, Some((exit, else_end)), else_end),
+                    None => (exit, None, exit),
+                }
+            }
+            _ => (exit, None, exit),
         };
 
         let then = self.parse_branch(body, then_end)?;
@@ -2154,24 +2181,38 @@ impl<'a> Parser<'a> {
     /// ```
     ///
     /// The conditional jumps of the outer loop's own `until` condition go to
-    /// the same head and must not be taken for an inner `repeat`. The last
-    /// of them ends the loop. An earlier one, such as `a` in
-    /// `until a and b`, starts a cluster that reaches that end.
+    /// the same head and must not be taken for an inner `repeat`, such as
+    /// those of both `b` and `c` in `until (a or b) and c`. The condition is
+    /// the longest one that exits to the head and the end of the loop.
     fn parse_loop_starting_repeat_body(&mut self, head: Ip, end: Ip) -> Result<Option<Ip>> {
-        let base = self.depth()?;
-        let closes_outer_loop = |jump: Ip| {
-            matches!(
-                branch::discover(&self.cfg, jump, base),
-                Ok(Shape::Statement { body, exit, .. }) if body == end && exit == head
-            )
-        };
         let while_back = self.cfg.while_back_jump(head, end);
-        let repeat_back = self
-            .cfg
-            .repeat_back_jumps(head, end)
-            .filter(|&back| !closes_outer_loop(back))
-            .max();
+        let mut repeat_back = None;
+        // The last conditional jump to the head belongs to the outer loop.
+        if self.cfg.repeat_back_jumps(head, end).count() > 1 {
+            let base = self.depth()?;
+            let until = (head.0..end.0)
+                .map(Ip)
+                .filter(|&ip| matches!(self.cfg.branch(ip), Some(Branch::Cond { .. })))
+                .find_map(|first| self.discover_until(first, base, head, end));
+            let until_start = match &until {
+                Some(Shape::Statement { atoms, .. }) => atoms.first().map(|atom| atom.jump),
+                _ => None,
+            };
+            repeat_back = self
+                .cfg
+                .repeat_back_jumps(head, end)
+                .filter(|&back| until_start.is_some_and(|start| back < start))
+                .max();
+        }
         self.parse_outermost_loop(head, while_back, repeat_back)
+    }
+
+    /// Discover the `until` condition of the `repeat` loop in `[head, end)`,
+    /// if the condition starting with the jump at `first` is one.
+    fn discover_until(&self, first: Ip, base: u32, head: Ip, end: Ip) -> Option<Shape> {
+        branch::discover_condition(&self.cfg, first, base, |body, exit| {
+            body == end && exit == head
+        })
     }
 
     /// Parse the loop at `head` that closes last, given the last backward
@@ -2206,17 +2247,16 @@ impl<'a> Parser<'a> {
         let exit = back.offset(1);
         let condition = branch::first_atom(&self.cfg, head, base)
             .filter(|&jump| jump < back)
-            .and_then(|jump| branch::discover(&self.cfg, jump, base).ok())
+            .and_then(|jump| {
+                branch::discover_condition(&self.cfg, jump, base, |body, false_exit| {
+                    body <= back && self.cfg.chain_reaches(exit, false_exit)
+                })
+            })
             .and_then(|shape| match shape {
                 Shape::Statement {
-                    atoms,
-                    tree,
-                    body,
-                    exit: false_exit,
-                } if body <= back && self.cfg.chain_reaches(exit, false_exit) => {
-                    Some((atoms, tree, body))
-                }
-                _ => None,
+                    atoms, tree, body, ..
+                } => Some((atoms, tree, body)),
+                Shape::Value { .. } => None,
             });
         let (cond, body_start, skip_loop_head) = match condition {
             Some((atoms, tree, body)) => {
@@ -2431,6 +2471,31 @@ impl<'a> Parser<'a> {
         )?;
         Ok(exit)
     }
+}
+
+/// Build a block from its statements.
+///
+/// Lua 4.0 allows `break` and `return` only as the last statement of a block
+/// (`chunk` in `lparser.c`). One that has statements after it must have been
+/// the end of a nested block. Without locals, that block leaves no trace in
+/// the bytecode, so the statement gets a `do ... end` of its own:
+///
+/// ```lua
+/// while a do do f() break end g() end
+/// while a do f() do break end g() end
+/// ```
+fn block_of(mut nodes: Vec<Node>) -> Block {
+    if let Some((_, earlier)) = nodes.split_last_mut() {
+        for node in earlier {
+            if let Node::Stmt(stmt @ (Stmt::Break | Stmt::Return(_))) = node {
+                let inner = std::mem::replace(stmt, Stmt::Break);
+                *stmt = Stmt::Block(Block {
+                    nodes: vec![Node::Stmt(inner)],
+                });
+            }
+        }
+    }
+    Block { nodes }
 }
 
 /// Build the expression of a boolean tree from its atoms' expressions and

@@ -117,10 +117,8 @@ pub(super) fn discover(cfg: &Cfg, first: Ip, base: u32) -> Result<Shape> {
             return Ok(shape);
         }
     }
-    for count in (1..=atoms.len()).rev() {
-        if let Some(shape) = statement_shape(&atoms[..count]) {
-            return Ok(shape);
-        }
+    if let Some(shape) = condition_shape(cfg, &atoms, |_, _| true) {
+        return Ok(shape);
     }
     let targets: Vec<String> = atoms
         .iter()
@@ -131,6 +129,35 @@ pub(super) fn discover(cfg: &Cfg, first: Ip, base: u32) -> Result<Shape> {
         targets.join(", ")
     ))
     .into()
+}
+
+/// Discover the longest statement condition whose first conditional jump is
+/// `first` and whose true and false exits satisfy `fits`.
+///
+/// The start of a loop body may continue its condition: the jumps of
+/// `while a do if b then break end end` also read as one condition. A loop
+/// knows where its condition must exit, which selects the right reading.
+pub(super) fn discover_condition(
+    cfg: &Cfg,
+    first: Ip,
+    base: u32,
+    fits: impl Fn(Ip, Ip) -> bool,
+) -> Option<Shape> {
+    condition_shape(cfg, &atom_chain(cfg, first, base)?, fits)
+}
+
+/// Find the longest prefix of `atoms` that is a statement condition whose
+/// true and false exits satisfy `fits`.
+fn condition_shape(cfg: &Cfg, atoms: &[Atom], fits: impl Fn(Ip, Ip) -> bool) -> Option<Shape> {
+    (1..=atoms.len()).rev().find_map(|count| {
+        let atoms = &atoms[..count];
+        [statement_shape(atoms), threaded_statement_shape(cfg, atoms)]
+            .into_iter()
+            .flatten()
+            .find(
+                |shape| matches!(shape, Shape::Statement { body, exit, .. } if fits(*body, *exit)),
+            )
+    })
 }
 
 /// Find the conditional jump ending the first atom of a condition starting
@@ -285,6 +312,26 @@ fn statement_shape(atoms: &[Atom]) -> Option<Shape> {
         body,
         exit,
     })
+}
+
+/// Interpret `atoms` as the condition of a statement whose body starts with
+/// an `OP_JMP`, as in `if a or b then break end`.
+///
+/// The jump of `a` to the body is then threaded to the destination of that
+/// `OP_JMP`. It is resolved back to the body here.
+fn threaded_statement_shape(cfg: &Cfg, atoms: &[Atom]) -> Option<Shape> {
+    let body = atoms.last()?.fallthrough();
+    if !matches!(cfg.branch(body), Some(Branch::Jump { .. })) {
+        return None;
+    }
+    let mut resolved = atoms.to_vec();
+    for atom in &mut resolved {
+        if cfg.chain_reaches(body, atom.target) {
+            atom.target = body;
+        }
+    }
+    statement_shape(&resolved)
+        .filter(|shape| matches!(shape, Shape::Statement { body, exit, .. } if body != exit))
 }
 
 /// Interpret `atoms` as the leading atoms of a value cluster.
