@@ -350,7 +350,8 @@ cargo build -p luac40 --release
 cargo test -- --ignored round_trip
 ```
 
-`round_trip_fixtures` needs only the compiler. `round_trip_corpus` also needs
+`round_trip_fixtures` and `round_trip_lua_test_suite`, which checks the scripts
+in `vendor/lua40/test`, need only the compiler. `round_trip_corpus` also needs
 the local `data/aquanox` scripts. Set `LUAC40` to use a compiler from another
 path. For a single file, compare listings by hand:
 
