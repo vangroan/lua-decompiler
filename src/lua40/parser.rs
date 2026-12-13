@@ -1335,10 +1335,24 @@ impl<'a> Parser<'a> {
     /// `luaK_code2` in `lcode.c` merges any `OP_POP` right after an
     /// `OP_SETTABLE` into its `B` operand. Like a separate `OP_POP`, it
     /// removes the locals of a block that ends, or belongs to a `break`.
+    ///
+    /// Several pops may be merged into one store. The pops of nested blocks
+    /// that end together are treated as one block, which compiles the same.
+    /// In `do local x = 1 t.x = x end break`, the pop of the block comes
+    /// first, and the dead `OP_PUSHNIL n` of the `break` tells its share.
     fn parse_merged_pop(&mut self, store: Ip, count: u32, mode: Mode) -> Result<Ip> {
         if count > 0 {
-            if let Some(next) = self.parse_break_after_pop(store, count, mode)? {
-                return Ok(next);
+            let break_pops = self
+                .break_pops_after(store, mode)
+                .map(|(break_pops, _)| break_pops)
+                .filter(|&break_pops| break_pops <= count);
+            if let Some(break_pops) = break_pops {
+                if break_pops < count {
+                    self.parse_pop(store, count - break_pops, mode)?;
+                }
+                if let Some(next) = self.parse_break_after_pop(store, break_pops, mode)? {
+                    return Ok(next);
+                }
             }
             self.parse_pop(store, count, mode)?;
         }
@@ -1880,33 +1894,38 @@ impl<'a> Parser<'a> {
         Ok(if popped > 0 { next.offset(1) } else { next })
     }
 
-    /// Check whether the jump at `jump` is followed by the dead
-    /// `OP_PUSHNIL n` of a `break` that popped `popped` locals.
+    /// Find the number of locals popped by the `break` right after `ip`, if
+    /// there is one that pops locals, and its jump target.
     ///
-    /// Without it, a pop before the jump ended a block of its own, as in
-    /// `do local x = 1 end break`.
-    fn restores_popped_locals(&self, jump: Ip, popped: u32, scope: Scope) -> bool {
-        let restore = jump.offset(1);
-        restore < scope.end
-            && matches!(self.cfg.op(restore), Some(Op::PushNil { count }) if *count == popped)
+    /// The instruction at `ip` does the popping: an `OP_POP n`, or an
+    /// `OP_SETTABLE` that the `OP_POP n` was merged into. The dead
+    /// `OP_PUSHNIL n` after the jump gives the number. Without it, the pop
+    /// ended a block of its own, as in `do local x = 1 end break`.
+    ///
+    /// A jump at the end of the block is not a `break` either: it closes or
+    /// skips part of the enclosing statement, and the pop before it removes
+    /// the block's own locals.
+    fn break_pops_after(&self, ip: Ip, mode: Mode) -> Option<(u32, Ip)> {
+        let Mode::Block(scope) = mode else {
+            return None;
+        };
+        let (jump, restore) = (ip.offset(1), ip.offset(2));
+        match (self.cfg.branch(jump), self.cfg.op(restore)) {
+            (Some(Branch::Jump { target }), Some(Op::PushNil { count }))
+                if restore < scope.end && self.is_break(target) =>
+            {
+                Some((*count, target))
+            }
+            _ => None,
+        }
     }
 
-    /// Parse the `break` right after `ip`, if there is one, where the
-    /// instruction at `ip` pops `popped` values for it: an `OP_POP n`, or an
-    /// `OP_SETTABLE` that the `OP_POP n` was merged into.
-    ///
-    /// A jump at the end of the block is not a `break`: it closes or skips
-    /// part of the enclosing statement, and the pop before it removes the
-    /// block's own locals. The pop also belongs to a block when the dead
-    /// `OP_PUSHNIL n` after the jump is missing.
+    /// Parse the `break` right after the `OP_POP popped` at `ip`, if the pop
+    /// belongs to one (see [`Self::break_pops_after`]).
     fn parse_break_after_pop(&mut self, ip: Ip, popped: u32, mode: Mode) -> Result<Option<Ip>> {
-        let jump = ip.offset(1);
-        match (mode, self.cfg.branch(jump)) {
-            (Mode::Block(scope), Some(Branch::Jump { target }))
-                if jump < scope.end
-                    && self.is_break(target)
-                    && self.restores_popped_locals(jump, popped, scope) =>
-            {
+        match self.break_pops_after(ip, mode) {
+            Some((count, target)) if count == popped => {
+                let jump = ip.offset(1);
                 self.parse_break(jump, target, mode, popped)
                     .map(Some)
                     .map_err(|error| error.at(self.location(jump)))
@@ -2257,27 +2276,35 @@ impl<'a> Parser<'a> {
         Ok(exit)
     }
 
-    /// Check a `for` loop's shape: the prepare instruction at `prep` jumps
-    /// to `exit`, right after the loop instruction, which jumps back to the
-    /// first body instruction. Return the loop instruction's position.
-    fn check_for_shape(&self, prep: Ip, exit: Ip, scope: Scope) -> Result<Ip> {
-        let back = exit.0.checked_sub(1).map(Ip).filter(|&back| back > prep);
-        let closes = back.is_some_and(|back| {
-            matches!(
-                (self.cfg.branch(prep), self.cfg.branch(back)),
-                (Some(Branch::ForPrep { .. }), Some(Branch::ForLoop { target }))
-                    | (Some(Branch::LForPrep { .. }), Some(Branch::LForLoop { target }))
-                    if target == prep.offset(1)
-            )
-        });
-        match back {
-            Some(back) if closes && exit <= scope.end => Ok(back),
-            _ => Error::new_parser(format!(
-                "loop preparation jumps to ip{exit}, which does not follow a matching \
-                 loop instruction in the enclosing block"
-            ))
-            .into(),
-        }
+    /// Check a `for` loop's shape and return the position of its loop
+    /// instruction, the one that jumps back to the first body instruction.
+    ///
+    /// The prepare instruction at `prep` jumps to `target`, the exit right
+    /// after the loop instruction. When the exit is an `OP_JMP`, such as the
+    /// end of a `while` body or the jump over an `else` block, the compiler
+    /// threads the prepare jump to that jump's own destination.
+    fn check_for_shape(&self, prep: Ip, target: Ip, scope: Scope) -> Result<Ip> {
+        let body = prep.offset(1);
+        self.cfg
+            .incoming(body)
+            .iter()
+            .copied()
+            .find(|&back| {
+                back > prep
+                    && back < scope.end
+                    && matches!(
+                        (self.cfg.branch(prep), self.cfg.branch(back)),
+                        (Some(Branch::ForPrep { .. }), Some(Branch::ForLoop { .. }))
+                            | (Some(Branch::LForPrep { .. }), Some(Branch::LForLoop { .. }))
+                    )
+                    && self.cfg.chain_reaches(back.offset(1), target)
+            })
+            .ok_or_else(|| {
+                Error::new_parser(format!(
+                    "loop preparation jumps to ip{target}, which does not follow a matching \
+                     loop instruction in the enclosing block"
+                ))
+            })
     }
 
     /// Bind the control locals of a `for` loop starting at `body`.
@@ -2335,11 +2362,12 @@ impl<'a> Parser<'a> {
     /// ```
     ///
     /// `fornum` pushes the step `1` when the source has none.
-    fn parse_numeric_for(&mut self, ip: Ip, exit: Ip, mode: Mode) -> Result<Ip> {
+    fn parse_numeric_for(&mut self, ip: Ip, target: Ip, mode: Mode) -> Result<Ip> {
         let Mode::Block(scope) = mode else {
             return Error::new_parser("for loop inside an expression").into();
         };
-        let back = self.check_for_shape(ip, exit, scope)?;
+        let back = self.check_for_shape(ip, target, scope)?;
+        let exit = back.offset(1);
         let mut values = self.pop_exprs(3)?.into_iter();
         let (Some(start), Some(limit), Some(step)) = (values.next(), values.next(), values.next())
         else {
@@ -2377,11 +2405,12 @@ impl<'a> Parser<'a> {
     /// ```text
     /// for k, v in t do A end    t; LFORPREP exit; A; LFORLOOP body; exit:
     /// ```
-    fn parse_generic_for(&mut self, ip: Ip, exit: Ip, mode: Mode) -> Result<Ip> {
+    fn parse_generic_for(&mut self, ip: Ip, target: Ip, mode: Mode) -> Result<Ip> {
         let Mode::Block(scope) = mode else {
             return Error::new_parser("for loop inside an expression").into();
         };
-        let back = self.check_for_shape(ip, exit, scope)?;
+        let back = self.check_for_shape(ip, target, scope)?;
+        let exit = back.offset(1);
         let table = self.pop_expr()?;
         self.promote_pending_locals(ip)?;
         let body_start = ip.offset(1);
