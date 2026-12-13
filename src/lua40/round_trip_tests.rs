@@ -34,7 +34,7 @@ const MISMATCHES_SHOWN: usize = 10;
 /// Lua sources whose compiled main chunks must survive a round trip.
 ///
 /// They cover each construct the decompiler reconstructs.
-const FIXTURES: [&str; 34] = [
+const FIXTURES: [&str; 36] = [
     // Statements and expressions.
     "x = 1 y = -2.5 z = \"text\\n\" w = nil",
     "x = (a + 1) * b / c ^ 2 - -d",
@@ -55,6 +55,8 @@ const FIXTURES: [&str; 34] = [
     "while a do if b then x = 1 end end",
     "while a do local t = b if t then break end end",
     "repeat a = a + 1 until a > 10",
+    "repeat while a do b = 1 end until c repeat while a do b = 1 end x = 2 until c and d",
+    "repeat repeat a = 1 until b x = 1 until c or d repeat while 1 do a = 1 end until b",
     "for i = 1, 10 do f(i) end for i = 10, 1, -1 do f(i) end for k, v in t do f(k, v) end",
     // Functions, parameters and varargs.
     "function f(a, b) return a + b end function g() end",

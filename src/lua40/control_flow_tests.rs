@@ -382,6 +382,71 @@ fn reconstructs_repeat_until_loops() {
 }
 
 #[test]
+fn reconstructs_loops_at_the_start_of_a_repeat_body() {
+    // repeat while a do b = 1 end until c
+    //
+    // Both loops start at ip0. The `while` closes with the OP_JMP at ip4 and
+    // the `repeat`, which closes later, with the conditional jump at ip6.
+    let source = decompile_frame(
+        1,
+        &[b"a", b"b", b"c"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 3),
+            s(Opcode::PushInt, 1),
+            u(Opcode::SetGlobal, 1),
+            s(Opcode::Jump, -5),
+            u(Opcode::GetGlobal, 2),
+            s(Opcode::JumpFalse, -7),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "repeat\n",
+            "    while a do\n",
+            "        b = 1\n",
+            "    end\n",
+            "until c\n",
+        )
+    );
+
+    // repeat repeat a = 1 until b x = 1 until c and d
+    //
+    // All three conditional jumps return to ip0. The one at ip3 closes the
+    // inner loop; the other two form the condition of the outer one.
+    let source = decompile_frame(
+        1,
+        &[b"a", b"b", b"x", b"c", b"d"],
+        &[
+            s(Opcode::PushInt, 1),
+            u(Opcode::SetGlobal, 0),
+            u(Opcode::GetGlobal, 1),
+            s(Opcode::JumpFalse, -4),
+            s(Opcode::PushInt, 1),
+            u(Opcode::SetGlobal, 2),
+            u(Opcode::GetGlobal, 3),
+            s(Opcode::JumpFalse, -8),
+            u(Opcode::GetGlobal, 4),
+            s(Opcode::JumpFalse, -10),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "repeat\n",
+            "    repeat\n",
+            "        a = 1\n",
+            "    until b\n",
+            "    x = 1\n",
+            "until c and d\n",
+        )
+    );
+}
+
+#[test]
 fn reconstructs_numeric_and_table_for_loops() {
     // for i = 1, 10 do f(i) end
     // for i = 10, 1, -1 do f(i) end

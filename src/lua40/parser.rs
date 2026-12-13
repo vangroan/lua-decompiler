@@ -370,8 +370,9 @@ impl<'a> Parser<'a> {
 
     /// Parse the statements of a block, from `start` to `scope.end`.
     ///
-    /// A backward jump target at a statement boundary is a loop head,
-    /// except at `skip_loop_head`, the head of a loop whose body this is.
+    /// A backward jump target at a statement boundary is a loop head. At
+    /// `skip_loop_head`, the head of a loop whose body this is, only a loop
+    /// nested directly at the start of a `repeat` body is one.
     fn parse_statements(
         &mut self,
         start: Ip,
@@ -380,12 +381,14 @@ impl<'a> Parser<'a> {
     ) -> Result<()> {
         let mut ip = start;
         while ip < scope.end {
-            let looped = if skip_loop_head == Some(ip) {
-                None
-            } else {
+            let looped = if skip_loop_head != Some(ip) {
                 self.parse_loop(ip, scope.end)
-                    .map_err(|error| error.at(self.location(ip)))?
-            };
+            } else if scope.until_head == Some(ip) {
+                self.parse_loop_starting_repeat_body(ip, scope.end)
+            } else {
+                Ok(None)
+            }
+            .map_err(|error| error.at(self.location(ip)))?;
             ip = match looped {
                 Some(next) => next,
                 None => self.parse_instruction(ip, Mode::Block(scope))?,
@@ -1950,14 +1953,62 @@ impl<'a> Parser<'a> {
 
     /// Parse the loop starting at `head`, if `head` is the target of a
     /// backward jump from the block ending at `end`.
+    ///
+    /// Loops nested directly at the start of one another share their head.
+    /// The outermost one closes last, so the last backward jump tells which
+    /// loop starts here. In a `while` loop it is always the closing
+    /// `OP_JMP`: conditional jumps to the head before it are `if` exits
+    /// threaded through that `OP_JMP`.
     fn parse_loop(&mut self, head: Ip, end: Ip) -> Result<Option<Ip>> {
-        if let Some(back) = self.cfg.while_back_jump(head, end) {
-            return self.parse_while(head, back).map(Some);
+        let while_back = self.cfg.while_back_jump(head, end);
+        let repeat_back = self.cfg.repeat_back_jumps(head, end).max();
+        self.parse_outermost_loop(head, while_back, repeat_back)
+    }
+
+    /// Parse the loop nested directly at the start of the body of the
+    /// `repeat` loop in `[head, end)`, if there is one:
+    ///
+    /// ```text
+    /// repeat while c do A end B until d
+    ///     head: c; A; JMP head; B; d (false exit to head); end:
+    /// ```
+    ///
+    /// The conditional jumps of the outer loop's own `until` condition go to
+    /// the same head and must not be taken for an inner `repeat`. The last
+    /// of them ends the loop. An earlier one, such as `a` in
+    /// `until a and b`, starts a cluster that reaches that end.
+    fn parse_loop_starting_repeat_body(&mut self, head: Ip, end: Ip) -> Result<Option<Ip>> {
+        let base = self.depth()?;
+        let closes_outer_loop = |jump: Ip| {
+            matches!(
+                branch::discover(&self.cfg, jump, base),
+                Ok(Shape::Statement { body, exit, .. }) if body == end && exit == head
+            )
+        };
+        let while_back = self.cfg.while_back_jump(head, end);
+        let repeat_back = self
+            .cfg
+            .repeat_back_jumps(head, end)
+            .filter(|&back| !closes_outer_loop(back))
+            .max();
+        self.parse_outermost_loop(head, while_back, repeat_back)
+    }
+
+    /// Parse the loop at `head` that closes last, given the last backward
+    /// jumps of a `while` and a `repeat` loop there.
+    fn parse_outermost_loop(
+        &mut self,
+        head: Ip,
+        while_back: Option<Ip>,
+        repeat_back: Option<Ip>,
+    ) -> Result<Option<Ip>> {
+        match (while_back, repeat_back) {
+            (Some(back), repeat) if repeat.is_none_or(|repeat| repeat < back) => {
+                self.parse_while(head, back).map(Some)
+            }
+            (_, Some(back)) => self.parse_repeat(head, back).map(Some),
+            (_, None) => Ok(None),
         }
-        if let Some(back) = self.cfg.repeat_back_jump(head, end) {
-            return self.parse_repeat(head, back).map(Some);
-        }
-        Ok(None)
     }
 
     /// `while` loop from `head` to the backward `OP_JMP` at `back`:
