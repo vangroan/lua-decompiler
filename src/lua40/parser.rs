@@ -119,6 +119,8 @@ struct LoopFrame {
 /// Statement block being parsed.
 #[derive(Debug, Clone, Copy)]
 struct Scope {
+    /// First instruction of the block.
+    start: Ip,
     /// Instruction right after the last instruction of the block.
     end: Ip,
     /// Head of the `repeat` loop whose body is this block. A condition whose
@@ -215,6 +217,20 @@ struct TableBuilder {
 struct Local {
     name: String,
     stack_offset: u32,
+    /// Declaration statement of the local. `None` for locals that have no
+    /// statement of their own: parameters and loop control variables.
+    declared: Option<NodePosition>,
+}
+
+/// Position of a syntax node in the parser's node buffer.
+///
+/// The locals of one declaration, as in `local a, b = f()`, share it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NodePosition {
+    /// Instruction that the node is buffered at.
+    ip: Ip,
+    /// Index among the nodes of that instruction.
+    index: usize,
 }
 
 /// Generator of local names for a function whose chunk has no debug names.
@@ -302,6 +318,7 @@ impl<'a> Parser<'a> {
         // The function body is every instruction before the final `OP_END`.
         let end = self.cfg.end();
         let scope = Scope {
+            start: Ip(0),
             end,
             until_head: None,
         };
@@ -346,7 +363,11 @@ impl<'a> Parser<'a> {
                 .debug_local_name(stack_offset, Ip(0))
                 .unwrap_or_else(|| self.local_namer.next());
             params.push(Ident::new(&name));
-            self.locals.push(Local { name, stack_offset });
+            self.locals.push(Local {
+                name,
+                stack_offset,
+                declared: None,
+            });
         }
         if self.proto.is_vararg {
             // The name is fixed by the language, so it is not taken from
@@ -354,6 +375,7 @@ impl<'a> Parser<'a> {
             self.locals.push(Local {
                 name: "arg".to_owned(),
                 stack_offset: num_params,
+                declared: None,
             });
         }
         self.local_end = frame;
@@ -370,8 +392,9 @@ impl<'a> Parser<'a> {
 
     /// Parse the statements of a block, from `start` to `scope.end`.
     ///
-    /// A backward jump target at a statement boundary is a loop head,
-    /// except at `skip_loop_head`, the head of a loop whose body this is.
+    /// A backward jump target at a statement boundary is a loop head. At
+    /// `skip_loop_head`, the head of a loop whose body this is, only a loop
+    /// nested directly at the start of a `repeat` body is one.
     fn parse_statements(
         &mut self,
         start: Ip,
@@ -380,12 +403,14 @@ impl<'a> Parser<'a> {
     ) -> Result<()> {
         let mut ip = start;
         while ip < scope.end {
-            let looped = if skip_loop_head == Some(ip) {
-                None
-            } else {
+            let looped = if skip_loop_head != Some(ip) {
                 self.parse_loop(ip, scope.end)
-                    .map_err(|error| error.at(self.location(ip)))?
-            };
+            } else if scope.until_head == Some(ip) {
+                self.parse_loop_starting_repeat_body(ip, scope.end)
+            } else {
+                Ok(None)
+            }
+            .map_err(|error| error.at(self.location(ip)))?;
             ip = match looped {
                 Some(next) => next,
                 None => self.parse_instruction(ip, Mode::Block(scope))?,
@@ -472,7 +497,7 @@ impl<'a> Parser<'a> {
                 if let Some(next) = self.parse_break_after_pop(ip, *n, mode)? {
                     return Ok(next);
                 }
-                self.parse_pop(ip, *n)
+                self.parse_pop(ip, *n, mode)
             }
             Op::PushInt { value } => self.push_expr(ip, Expr::Literal(Lit::Int(*value))),
             Op::PushString { string_id } => self.parse_push_string(ip, *string_id),
@@ -495,7 +520,7 @@ impl<'a> Parser<'a> {
             Op::SetTable {
                 table_offset,
                 pop_count,
-            } => self.parse_set_table(ip, *table_offset, *pop_count),
+            } => return self.parse_set_table(ip, *table_offset, *pop_count, mode),
             Op::SetList { block_index, count } => self.parse_set_list(*block_index, *count),
             Op::SetMap { count } => self.parse_set_map(*count),
             Op::Add => self.parse_binary_op(ip, BinOp::Add),
@@ -604,6 +629,35 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// Position of the next node that [`Self::emit_node`] adds at `ip`.
+    fn next_node_position(&self, ip: Ip) -> Result<NodePosition> {
+        let nodes = self
+            .nodes
+            .get(ip.as_usize())
+            .ok_or_else(|| Error::new_parser("instruction has no syntax node slot"))?;
+        Ok(NodePosition {
+            ip,
+            index: nodes.len(),
+        })
+    }
+
+    /// Take the nodes from position `start` up to and including those of
+    /// the instruction at `last`.
+    fn take_nodes(&mut self, start: NodePosition, last: Ip) -> Result<Vec<Node>> {
+        let mut slots = self
+            .nodes
+            .get_mut(start.ip.as_usize()..=last.as_usize())
+            .unwrap_or_default()
+            .iter_mut();
+        let first = slots
+            .next()
+            .filter(|nodes| start.index <= nodes.len())
+            .ok_or_else(|| Error::new_parser("declaration is not among the syntax nodes"))?;
+        let mut nodes = first.split_off(start.index);
+        nodes.extend(slots.flat_map(std::mem::take));
+        Ok(nodes)
+    }
+
     /// Name of the local in `stack_offset` at `ip` from the chunk's debug
     /// information, if it has any.
     ///
@@ -620,6 +674,16 @@ impl<'a> Parser<'a> {
             .nth(index)
             .map(|local| local.varname.clone())
             .filter(|name| is_lua_name(name))
+    }
+
+    /// Number of locals active at `ip` according to the chunk's debug
+    /// information.
+    fn debug_local_count(&self, ip: Ip) -> usize {
+        self.proto
+            .locals
+            .iter()
+            .filter(|local| local.startpc <= ip.0 && ip.0 < local.endpc)
+            .count()
     }
 
     fn local_name(&mut self, stack_offset: u32, ip: Ip) -> Result<String> {
@@ -641,6 +705,7 @@ impl<'a> Parser<'a> {
         self.locals.push(Local {
             name: name.clone(),
             stack_offset,
+            declared: None,
         });
         Ok(name)
     }
@@ -653,7 +718,8 @@ impl<'a> Parser<'a> {
             ))
             .into();
         }
-        let name = self.bind_next_local(ip)?;
+        let declared = self.next_node_position(ip)?;
+        let name = self.bind_next_local(ip, declared)?;
         self.emit_node(
             ip,
             Node::Stmt(Stmt::LocalVar(LocalVar {
@@ -665,8 +731,8 @@ impl<'a> Parser<'a> {
     }
 
     /// Make the slot at the end of the active locals a new local, named at
-    /// `ip`, and return its name.
-    fn bind_next_local(&mut self, ip: Ip) -> Result<String> {
+    /// `ip` and declared by the statement at `declared`, and return its name.
+    fn bind_next_local(&mut self, ip: Ip, declared: NodePosition) -> Result<String> {
         let stack_offset = self.local_end;
         let name = self
             .debug_local_name(stack_offset, ip)
@@ -678,6 +744,7 @@ impl<'a> Parser<'a> {
         self.locals.push(Local {
             name: name.clone(),
             stack_offset,
+            declared: Some(declared),
         });
         Ok(name)
     }
@@ -704,7 +771,8 @@ impl<'a> Parser<'a> {
                 Slot::MultiCall { call, results } => (vec![Expr::Call(call)], results),
                 slot => (vec![StackValue { slot, origin }.into_expr()?], 1),
             };
-            let mut names = vec![Ident::new(self.bind_next_local(ip)?)];
+            let declared = self.next_node_position(origin)?;
+            let mut names = vec![Ident::new(self.bind_next_local(ip, declared)?)];
             for _ in 1..slots {
                 match self.stack.first() {
                     Some(StackValue {
@@ -720,7 +788,7 @@ impl<'a> Parser<'a> {
                         .into()
                     }
                 }
-                names.push(Ident::new(self.bind_next_local(ip)?));
+                names.push(Ident::new(self.bind_next_local(ip, declared)?));
             }
             self.emit_node(
                 origin,
@@ -894,33 +962,67 @@ impl<'a> Parser<'a> {
         self.push_expr(ip, Expr::Function(Box::new(function)))
     }
 
-    fn parse_pop(&mut self, ip: Ip, count: u32) -> Result<()> {
-        let count = usize::try_from(count)
-            .map_err(|_| Error::new_parser("POP count cannot be represented"))?;
-        let frame_size = self.frame_size()?;
-        let total = frame_size
-            .checked_add(self.stack.len())
-            .ok_or_else(|| Error::new_parser("operand stack size overflows"))?;
-        if count > total {
-            return Err(err_stack_underflow());
+    /// `OP_POP U`: `a_u..a_1 -> -`, at the end of a block with `U` locals.
+    ///
+    /// `block` in `lparser.c` removes the locals of a block with one
+    /// `OP_POP`. Values still pending on the operand stack are locals whose
+    /// declarations have not been seen, as at any statement boundary. The
+    /// statements from the first removed local's declaration on become a
+    /// `do ... end` block; [`Self::parse_nested_block`] drops the `do` when
+    /// the block is the end of an enclosing statement's own block.
+    ///
+    /// A declaration with more values than names also pops, and compiles
+    /// the same as a declaration followed by a block:
+    ///
+    /// ```lua
+    /// local a = 1, 2
+    /// local a = 1 do local b = 2 end
+    /// ```
+    ///
+    /// The second form is written for both, so surplus values are kept.
+    ///
+    /// The pops of an assignment and of a `break` do not end a block; they
+    /// are handled by [`Self::parse_multiple_assignment`] and
+    /// [`Self::parse_break_after_pop`].
+    fn parse_pop(&mut self, ip: Ip, count: u32, mode: Mode) -> Result<()> {
+        let Mode::Block(scope) = mode else {
+            return Error::new_parser("POP inside an expression").into();
+        };
+        if count == 0 {
+            return Error::new_parser("POP must remove at least one value").into();
+        }
+        let depth = self.depth()?;
+        let base = depth.checked_sub(count).ok_or_else(err_stack_underflow)?;
+
+        // Debug locals are active up to the pop that ends their block, but
+        // only after the pop of a declaration's surplus values.
+        let ends_block = u32::try_from(self.debug_local_count(ip)) == Ok(depth);
+        self.promote_pending_locals(if ends_block { ip } else { ip.offset(1) })?;
+
+        let declared = |stack_offset: u32| {
+            self.locals
+                .iter()
+                .find(|local| local.stack_offset == stack_offset)
+                .and_then(|local| local.declared)
+        };
+        let Some(first) = declared(base).filter(|first| first.ip >= scope.start) else {
+            return Error::new_parser(format!(
+                "POP of {count} values removes stack slot {base}, which is not a local \
+                 declared in the same block"
+            ))
+            .into();
+        };
+        if base.checked_sub(1).and_then(declared) == Some(first) {
+            return Error::new_parser(format!(
+                "POP of {count} values removes only some of the locals declared at ip{}",
+                first.ip
+            ))
+            .into();
         }
 
-        let popped_temporaries = count.min(self.stack.len());
-        let popped = self
-            .stack
-            .split_off(self.stack.len().saturating_sub(popped_temporaries));
-        let popped_locals = count - popped_temporaries;
-        self.local_end -= u32::try_from(popped_locals)
-            .map_err(|_| Error::new_parser("POP count cannot be represented"))?;
-        self.locals
-            .retain(|local| local.stack_offset < self.local_end);
-
-        for value in popped {
-            if let Expr::Call(call) = value.into_expr()? {
-                self.emit_node(ip, Node::Stmt(Stmt::Call(call)))?;
-            }
-        }
-        Ok(())
+        let nodes = self.take_nodes(first, ip)?;
+        self.unbind_locals(count);
+        self.emit_node(first.ip, Node::Stmt(Stmt::Block(Block { nodes })))
     }
 
     fn parse_binary_op(&mut self, ip: Ip, op: BinOp) -> Result<()> {
@@ -1189,11 +1291,17 @@ impl<'a> Parser<'a> {
     /// `t[i] = v` where `t` is at stack position `top - A`.
     ///
     /// An assignment statement `t[i] = v` emits `A = 3, B = 3`; the compiler
-    /// merges a following `OP_POP n` into `B = 3 + n`. Values between the key
-    /// and `v` (`A > 3`) only occur in multiple assignments such as
-    /// `t.x, y = 1, 2`, which need statement-level analysis that is not
-    /// implemented yet.
-    fn parse_set_table(&mut self, ip: Ip, table_offset: u32, pop_count: u32) -> Result<()> {
+    /// merges a following `OP_POP n` into `B = 3 + n` (see
+    /// [`Self::parse_merged_pop`]). Values between the key and `v` (`A > 3`)
+    /// only occur in multiple assignments such as `t.x, y = 1, 2`, which
+    /// [`Self::parse_multiple_assignment`] parses.
+    fn parse_set_table(
+        &mut self,
+        ip: Ip,
+        table_offset: u32,
+        pop_count: u32,
+        mode: Mode,
+    ) -> Result<Ip> {
         if table_offset != 3 {
             return Error::new_parser(format!(
                 "SETTABLE with the table {table_offset} slots below the top \
@@ -1217,10 +1325,24 @@ impl<'a> Parser<'a> {
             ip,
             Node::Stmt(assignment(Var::Index(Box::new(Index { table, key })), rhs)),
         )?;
-        match pop_count - 3 {
-            0 => Ok(()),
-            extra => self.parse_pop(ip, extra),
+        self.parse_merged_pop(ip, pop_count - 3, mode)
+    }
+
+    /// Parse the `OP_POP` of `count` values that the compiler merged into
+    /// the `OP_SETTABLE` at `store`, if `count` is not zero, and return the
+    /// instruction to continue at.
+    ///
+    /// `luaK_code2` in `lcode.c` merges any `OP_POP` right after an
+    /// `OP_SETTABLE` into its `B` operand. Like a separate `OP_POP`, it
+    /// removes the locals of a block that ends, or belongs to a `break`.
+    fn parse_merged_pop(&mut self, store: Ip, count: u32, mode: Mode) -> Result<Ip> {
+        if count > 0 {
+            if let Some(next) = self.parse_break_after_pop(store, count, mode)? {
+                return Ok(next);
+            }
+            self.parse_pop(store, count, mode)?;
         }
+        Ok(store.offset(1))
     }
 
     /// `OP_SETLIST A B`: `t v_1..v_B -> t`, storing `t[A * FPF + i] = v_i`
@@ -1296,7 +1418,8 @@ impl<'a> Parser<'a> {
     /// the table and key of each of the `k` indexed targets below as
     /// garbage, so its `A` is `2 * (indexed targets after it) + j + 2` for
     /// target `v_j`. The `OP_POP 2k` that removes the garbage is merged
-    /// into the last store when that is a table store.
+    /// into the last store when that is a table store, and so is an
+    /// `OP_POP` after the statement (see [`Self::parse_merged_pop`]).
     ///
     /// Statements push before they store, so consecutive stores are always
     /// one statement. A single store without surplus values is left to the
@@ -1340,6 +1463,7 @@ impl<'a> Parser<'a> {
 
         // Check the table stores' operands, and find the garbage `OP_POP`.
         let mut garbage_seen = 0;
+        let mut merged_pop = None;
         for (index, (store_ip, op)) in stores.iter().enumerate() {
             let Op::SetTable {
                 table_offset,
@@ -1350,12 +1474,15 @@ impl<'a> Parser<'a> {
             };
             let position = target_count - u32::try_from(index).unwrap_or(u32::MAX);
             let expected_offset = garbage_seen + position + 2;
-            let expected_pops = if index + 1 == stores.len() {
-                1 + garbage
-            } else {
-                1
-            };
-            if (*table_offset, *pop_count) != (expected_offset, expected_pops) {
+            let is_last = index + 1 == stores.len();
+            let expected_pops = if is_last { 1 + garbage } else { 1 };
+            let extra_pops = pop_count.checked_sub(expected_pops);
+            if is_last {
+                merged_pop = extra_pops.map(|count| (*store_ip, count));
+            }
+            if *table_offset != expected_offset
+                || !extra_pops.is_some_and(|extra| extra == 0 || is_last)
+            {
                 return Error::new_parser(format!(
                     "SETTABLE A={table_offset} B={pop_count} at ip{store_ip} does not store \
                      target {position} of a {target_count}-target assignment \
@@ -1440,7 +1567,12 @@ impl<'a> Parser<'a> {
             ip,
             Node::Stmt(Stmt::Assign(Box::new(Assign { targets, values }))),
         )?;
-        Ok(Some(next))
+        match merged_pop {
+            Some((store, count)) => self
+                .parse_merged_pop(store, count, Mode::Block(scope))
+                .map(Some),
+            None => Ok(Some(next)),
+        }
     }
 
     /// Borrow the constructor on top of the operand stack.
@@ -1695,12 +1827,23 @@ impl<'a> Parser<'a> {
             ))
             .into();
         }
-        Ok(self.collect_block(start, scope.end))
+        let mut block = self.collect_block(start, scope.end);
+        // The `OP_POP` that ends this block has made a `do ... end` block of
+        // the statements since its first local. That is this block itself,
+        // not a nested one: at most one level is dropped, because a nested
+        // block has an `OP_POP` of its own.
+        if let Some(Node::Stmt(Stmt::Block(_))) = block.nodes.last() {
+            if let Some(Node::Stmt(Stmt::Block(own))) = block.nodes.pop() {
+                block.nodes.extend(own.nodes);
+            }
+        }
+        Ok(block)
     }
 
     /// Parse a block that is one branch of a statement.
     fn parse_branch(&mut self, start: Ip, end: Ip) -> Result<Block> {
         let scope = Scope {
+            start,
             end,
             until_head: None,
         };
@@ -1718,13 +1861,14 @@ impl<'a> Parser<'a> {
     ///
     /// Other unconditional jumps are consumed by the constructs they belong
     /// to. `breakstat` pops the locals of the blocks being left with an
-    /// `OP_POP n` before the jump (parsed by [`Self::parse_break_after_pop`])
-    /// and pushes `n` dead `nil`s after it to keep the compiler's stack
-    /// count; neither changes the stack of the code that follows.
+    /// `OP_POP n` before the jump, possibly merged into an `OP_SETTABLE`
+    /// (parsed by [`Self::parse_break_after_pop`]), and pushes `n` dead `nil`s after it to keep the compiler's stack
+    /// count; neither changes the stack of the code that follows. `popped`
+    /// is `n`, or zero for a `break` that leaves no locals.
     fn parse_break(&mut self, ip: Ip, target: Ip, mode: Mode, popped: u32) -> Result<Ip> {
-        let Mode::Block(scope) = mode else {
+        if !matches!(mode, Mode::Block(_)) {
             return Error::new_parser(format!("jump to ip{target} inside an expression")).into();
-        };
+        }
         if !self.is_break(target) {
             return Error::new_parser(format!(
                 "jump to ip{target} does not belong to a structured statement"
@@ -1733,20 +1877,40 @@ impl<'a> Parser<'a> {
         }
         self.emit_node(ip, Node::Stmt(Stmt::Break))?;
         let next = ip.offset(1);
-        let restores = popped > 0
-            && next < scope.end
-            && matches!(self.cfg.op(next), Some(Op::PushNil { count }) if *count == popped);
-        Ok(if restores { next.offset(1) } else { next })
+        Ok(if popped > 0 { next.offset(1) } else { next })
     }
 
-    /// `OP_POP n` followed by a `break`: the pop belongs to the `break`.
+    /// Check whether the jump at `jump` is followed by the dead
+    /// `OP_PUSHNIL n` of a `break` that popped `popped` locals.
+    ///
+    /// Without it, a pop before the jump ended a block of its own, as in
+    /// `do local x = 1 end break`.
+    fn restores_popped_locals(&self, jump: Ip, popped: u32, scope: Scope) -> bool {
+        let restore = jump.offset(1);
+        restore < scope.end
+            && matches!(self.cfg.op(restore), Some(Op::PushNil { count }) if *count == popped)
+    }
+
+    /// Parse the `break` right after `ip`, if there is one, where the
+    /// instruction at `ip` pops `popped` values for it: an `OP_POP n`, or an
+    /// `OP_SETTABLE` that the `OP_POP n` was merged into.
+    ///
+    /// A jump at the end of the block is not a `break`: it closes or skips
+    /// part of the enclosing statement, and the pop before it removes the
+    /// block's own locals. The pop also belongs to a block when the dead
+    /// `OP_PUSHNIL n` after the jump is missing.
     fn parse_break_after_pop(&mut self, ip: Ip, popped: u32, mode: Mode) -> Result<Option<Ip>> {
         let jump = ip.offset(1);
         match (mode, self.cfg.branch(jump)) {
-            (Mode::Block(_), Some(Branch::Jump { target })) if self.is_break(target) => self
-                .parse_break(jump, target, mode, popped)
-                .map(Some)
-                .map_err(|error| error.at(self.location(jump))),
+            (Mode::Block(scope), Some(Branch::Jump { target }))
+                if jump < scope.end
+                    && self.is_break(target)
+                    && self.restores_popped_locals(jump, popped, scope) =>
+            {
+                self.parse_break(jump, target, mode, popped)
+                    .map(Some)
+                    .map_err(|error| error.at(self.location(jump)))
+            }
             _ => Ok(None),
         }
     }
@@ -1950,14 +2114,62 @@ impl<'a> Parser<'a> {
 
     /// Parse the loop starting at `head`, if `head` is the target of a
     /// backward jump from the block ending at `end`.
+    ///
+    /// Loops nested directly at the start of one another share their head.
+    /// The outermost one closes last, so the last backward jump tells which
+    /// loop starts here. In a `while` loop it is always the closing
+    /// `OP_JMP`: conditional jumps to the head before it are `if` exits
+    /// threaded through that `OP_JMP`.
     fn parse_loop(&mut self, head: Ip, end: Ip) -> Result<Option<Ip>> {
-        if let Some(back) = self.cfg.while_back_jump(head, end) {
-            return self.parse_while(head, back).map(Some);
+        let while_back = self.cfg.while_back_jump(head, end);
+        let repeat_back = self.cfg.repeat_back_jumps(head, end).max();
+        self.parse_outermost_loop(head, while_back, repeat_back)
+    }
+
+    /// Parse the loop nested directly at the start of the body of the
+    /// `repeat` loop in `[head, end)`, if there is one:
+    ///
+    /// ```text
+    /// repeat while c do A end B until d
+    ///     head: c; A; JMP head; B; d (false exit to head); end:
+    /// ```
+    ///
+    /// The conditional jumps of the outer loop's own `until` condition go to
+    /// the same head and must not be taken for an inner `repeat`. The last
+    /// of them ends the loop. An earlier one, such as `a` in
+    /// `until a and b`, starts a cluster that reaches that end.
+    fn parse_loop_starting_repeat_body(&mut self, head: Ip, end: Ip) -> Result<Option<Ip>> {
+        let base = self.depth()?;
+        let closes_outer_loop = |jump: Ip| {
+            matches!(
+                branch::discover(&self.cfg, jump, base),
+                Ok(Shape::Statement { body, exit, .. }) if body == end && exit == head
+            )
+        };
+        let while_back = self.cfg.while_back_jump(head, end);
+        let repeat_back = self
+            .cfg
+            .repeat_back_jumps(head, end)
+            .filter(|&back| !closes_outer_loop(back))
+            .max();
+        self.parse_outermost_loop(head, while_back, repeat_back)
+    }
+
+    /// Parse the loop at `head` that closes last, given the last backward
+    /// jumps of a `while` and a `repeat` loop there.
+    fn parse_outermost_loop(
+        &mut self,
+        head: Ip,
+        while_back: Option<Ip>,
+        repeat_back: Option<Ip>,
+    ) -> Result<Option<Ip>> {
+        match (while_back, repeat_back) {
+            (Some(back), repeat) if repeat.is_none_or(|repeat| repeat < back) => {
+                self.parse_while(head, back).map(Some)
+            }
+            (_, Some(back)) => self.parse_repeat(head, back).map(Some),
+            (_, None) => Ok(None),
         }
-        if let Some(back) = self.cfg.repeat_back_jump(head, end) {
-            return self.parse_repeat(head, back).map(Some);
-        }
-        Ok(None)
     }
 
     /// `while` loop from `head` to the backward `OP_JMP` at `back`:
@@ -2001,6 +2213,7 @@ impl<'a> Parser<'a> {
         };
 
         let scope = Scope {
+            start: body_start,
             end: back,
             until_head: None,
         };
@@ -2024,6 +2237,7 @@ impl<'a> Parser<'a> {
         self.promote_pending_locals(head)?;
         let exit = back.offset(1);
         let scope = Scope {
+            start: head,
             end: exit,
             until_head: Some(head),
         };
@@ -2097,6 +2311,7 @@ impl<'a> Parser<'a> {
             self.locals.push(Local {
                 name: name.clone(),
                 stack_offset,
+                declared: None,
             });
             self.local_end += 1;
             bound.push(name);

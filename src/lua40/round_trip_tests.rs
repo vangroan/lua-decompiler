@@ -34,7 +34,7 @@ const MISMATCHES_SHOWN: usize = 10;
 /// Lua sources whose compiled main chunks must survive a round trip.
 ///
 /// They cover each construct the decompiler reconstructs.
-const FIXTURES: [&str; 32] = [
+const FIXTURES: [&str; 41] = [
     // Statements and expressions.
     "x = 1 y = -2.5 z = \"text\\n\" w = nil",
     "x = (a + 1) * b / c ^ 2 - -d",
@@ -47,12 +47,18 @@ const FIXTURES: [&str; 32] = [
     "if a and b or c then x = 1 end if not a then x = 2 end",
     "if a == 1 or a ~= b and a < c then f() end if a <= 1 and a > 2 or a >= 3 then g() end",
     "x = a and b y = a or b z = a < b w = not a or not b",
+    "x = a and b or c y = a < b and c or d z = a and b < c or d w = (a or b) and (c or d)",
+    "f(a and b or c, not (a and b or c)) if f(a and b or c) then g((a and b or c) + 1) end",
     // Loops.
     "while a < 10 do a = a + 1 end",
     "while 1 do if a then break end a = a + 1 end",
     "while a do if b then x = 1 end end",
     "while a do local t = b if t then break end end",
+    "while a do local t = b if t then t.x = 1 break end t.x = 2 end",
+    "while a do local t = b if t then t.x, a = 1, 2 break end t.x, t.y = 1, 2 end",
     "repeat a = a + 1 until a > 10",
+    "repeat while a do b = 1 end until c repeat while a do b = 1 end x = 2 until c and d",
+    "repeat repeat a = 1 until b x = 1 until c or d repeat while 1 do a = 1 end until b",
     "for i = 1, 10 do f(i) end for i = 10, 1, -1 do f(i) end for k, v in t do f(k, v) end",
     // Functions, parameters and varargs.
     "function f(a, b) return a + b end function g() end",
@@ -71,6 +77,10 @@ const FIXTURES: [&str; 32] = [
     "a, b = b, a t.x, a, u[k] = 1, 2, 3 a, t.x = 1, 2 a = 1, 2 a, b, c = 1",
     "a, b = f() local c, d = f() local e, g = 1, f() a = f(), g()",
     "local p, q a, p, q = 1 p, q = q, p t[p], t[q] = t[q], t[p]",
+    // Blocks and their locals.
+    "do local x = 1 end do local x = f() end local y = 2 do local y = y g(y) end g(y)",
+    "local a, b = 1, 2, 3 local c = f(), 4, g() do local d do local e end end",
+    "while a do if b then local x = f() else local y end do local z = 1 t.x = z end break end",
     // Concatenation chains.
     "s = a .. b .. c .. d s = (a .. b) .. c s = a .. (b .. c) .. d",
     "s = f(a .. b, c) .. g() .. \"x\"",

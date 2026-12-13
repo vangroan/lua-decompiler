@@ -565,18 +565,22 @@ impl Header {
             ))
             .into();
         }
-        if u16::from(self.size_instr_arg) != u16::from(self.size_instr) * 8 {
-            return Error::new_decoder(format!(
-                "instruction argument width {} does not match instruction size {}",
-                self.size_instr_arg,
-                u16::from(self.size_instr) * 8
-            ))
-            .into();
-        }
-        if self.size_instr_arg > 32 {
+        // `SIZE_INSTRUCTION` in `llimits.h` is the number of bits the fields
+        // of an instruction use: 32, or 16 for small installations. The
+        // `Instruction` type that stores them may be wider: it is an
+        // `unsigned long`, which has 8 bytes on 64-bit Linux and macOS.
+        if !matches!(self.size_instr_arg, 16 | 32) {
             return Error::new_decoder(format!(
                 "unsupported instruction argument width: {} bits",
                 self.size_instr_arg
+            ))
+            .into();
+        }
+        if u16::from(self.size_instr_arg) > u16::from(self.size_instr) * 8 {
+            return Error::new_decoder(format!(
+                "instruction argument width {} does not fit instruction size {}",
+                self.size_instr_arg,
+                u16::from(self.size_instr) * 8
             ))
             .into();
         }
@@ -1119,9 +1123,22 @@ impl<'a> Decoder<'a> {
         Ok(())
     }
 
+    /// Decode the fields of the instruction word `op`.
+    ///
+    /// The fields fill the low `size_instr_arg` bits. A wider word, such as
+    /// the 8-byte `Instruction` of LP64 platforms, has only zeros above
+    /// them; set bits there mean that the declared layout is wrong.
     fn decode_op(&self, op: u64, path: &str, index: usize) -> Result<Op> {
         use Opcode::*;
 
+        if op >> self.header.size_instr_arg != 0 {
+            return Error::new_decoder(format!(
+                "instruction 0x{op:x} at {path}@ip{index} does not fit the declared argument \
+                 width of {} bits",
+                self.header.size_instr_arg
+            ))
+            .into();
+        }
         let Header { size_op, .. } = self.header;
         let opcode_value = op & mask1!(size_op, 0);
         let opcode = Opcode::try_from(opcode_value).map_err(|_| {
@@ -1448,6 +1465,9 @@ pub(super) mod tests {
         size_int: u8,
         size_t: u8,
         size_instr: u8,
+        /// Bits used by the fields of an instruction. They fill the
+        /// instruction unless [`Layout::with_instr_arg`] says otherwise.
+        size_instr_arg: u8,
         size_number: u8,
     }
 
@@ -1464,7 +1484,15 @@ pub(super) mod tests {
                 size_int,
                 size_t,
                 size_instr,
+                size_instr_arg: size_instr * 8,
                 size_number,
+            }
+        }
+
+        const fn with_instr_arg(self, size_instr_arg: u8) -> Self {
+            Self {
+                size_instr_arg,
+                ..self
             }
         }
 
@@ -1529,9 +1557,9 @@ pub(super) mod tests {
             layout.size_int,
             layout.size_t,
             layout.size_instr,
-            layout.size_instr * 8,
+            layout.size_instr_arg,
             6,
-            if layout.size_instr == 2 { 4 } else { 9 },
+            if layout.size_instr_arg == 16 { 4 } else { 9 },
             layout.size_number,
         ];
         layout.append_number(&mut bytes, TEST_NUMBER);
@@ -1750,6 +1778,82 @@ pub(super) mod tests {
 
         assert_eq!(proto.source, "narrow");
         assert_eq!(proto.constants.numbers.as_ref(), &[12.5]);
+    }
+
+    #[test]
+    fn decodes_instructions_wider_than_their_argument_fields() {
+        // The layout of a chunk written by `luac` on 64-bit Linux or macOS:
+        // `size_t` and `Instruction` have 8 bytes, but the instruction
+        // fields still use 32 bits.
+        for endianess in [Endian::Little, Endian::Big] {
+            let layout = Layout::new(endianess, 4, 8, 8, 8).with_instr_arg(32);
+            let chunk = make_chunk(
+                layout,
+                Some(b"lp64"),
+                &[],
+                &[
+                    instruction_s(Opcode::PushInt as u64, -7),
+                    instruction_u(Opcode::PushNil as u64, 1),
+                    instruction_ab(Opcode::Call as u64, 0, 255),
+                    instruction_s(Opcode::Jump as u64, -4),
+                    Opcode::End as u64,
+                ],
+            );
+            let proto = decode(&chunk).expect("LP64 chunk should decode");
+            assert!(matches!(
+                proto.ops.as_ref(),
+                [
+                    Op::PushInt { value: -7 },
+                    Op::PushNil { count: 1 },
+                    Op::Call {
+                        stack_offset: 0,
+                        results: 255
+                    },
+                    Op::Jump { offset: -4 },
+                    Op::End,
+                ]
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_instructions_that_overflow_their_argument_fields() {
+        let layout = Layout::new(Endian::Little, 4, 8, 8, 8);
+
+        // Bit 32 is set, which no 32-bit field covers.
+        let overflowing = make_chunk(
+            layout.with_instr_arg(32),
+            Some(b"x"),
+            &[],
+            &[instruction_u(Opcode::PushNil as u64, 1) | 1 << 32, 0],
+        );
+        let error = decode(&overflowing).expect_err("bits above the fields must fail");
+        assert!(error.to_string().contains("main@ip0"), "{error}");
+        assert!(
+            error.to_string().contains("argument width of 32 bits"),
+            "{error}"
+        );
+
+        // Fields of 64 bits do not fit the IR's operands.
+        let error = decode(&make_chunk(layout, Some(b"x"), &[], &[0]))
+            .expect_err("64-bit fields must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported instruction argument width: 64"),
+            "{error}"
+        );
+
+        // Fields cannot be wider than the instruction.
+        let narrow = Layout::new(Endian::Little, 4, 4, 2, 8).with_instr_arg(32);
+        let error = decode(&make_chunk(narrow, Some(b"x"), &[], &[0]))
+            .expect_err("fields wider than the instruction must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("instruction argument width 32 does not fit instruction size 16"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2584,9 +2688,11 @@ pub(super) mod tests {
 
     #[test]
     fn parses_table_writes_and_merged_pops() {
-        // local v = 7
-        // t.x = v          -- OP_SETTABLE 3 3
-        // t[v] = t.x       -- OP_SETTABLE 3 4: merges the POP of local `v`
+        // do
+        //     local v = 7
+        //     t.x = v          -- OP_SETTABLE 3 3
+        //     t[v] = t.x       -- OP_SETTABLE 3 4: merges the POP of local `v`
+        // end
         // return
         let chunk = make_table_chunk(
             b"writes",
@@ -2607,10 +2713,10 @@ pub(super) mod tests {
             ],
         );
 
-        // The bare `return` shows that the merged pop also removed local `a`.
+        // At function level, only a `do ... end` block pops its locals.
         assert_eq!(
             decompile(&chunk).expect("table writes should parse"),
-            "local a = 7\nt.x = a\nt[a] = t.x\nreturn\n"
+            "do\n    local a = 7\n    t.x = a\n    t[a] = t.x\nend\nreturn\n"
         );
     }
 

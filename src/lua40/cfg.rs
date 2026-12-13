@@ -283,15 +283,15 @@ impl<'a> Cfg<'a> {
             .max()
     }
 
-    /// Last backward conditional jump to `head` from inside `(head, end)`,
-    /// which closes a `repeat` loop starting at `head`.
-    pub(super) fn repeat_back_jump(&self, head: Ip, end: Ip) -> Option<Ip> {
+    /// Backward conditional jumps to `head` from inside `(head, end)`. The
+    /// last one closes a `repeat` loop starting at `head`, unless a `while`
+    /// loop there closes after it.
+    pub(super) fn repeat_back_jumps(&self, head: Ip, end: Ip) -> impl Iterator<Item = Ip> + '_ {
         self.incoming(head)
             .iter()
             .copied()
-            .filter(|&source| head < source && source < end)
+            .filter(move |&source| head < source && source < end)
             .filter(|&source| matches!(self.branch(source), Some(Branch::Cond { .. })))
-            .max()
     }
 }
 

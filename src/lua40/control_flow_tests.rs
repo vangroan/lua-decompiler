@@ -214,6 +214,40 @@ fn reconstructs_short_circuit_and_comparison_values() {
 }
 
 #[test]
+fn reconstructs_values_that_mix_and_with_or() {
+    // x = a and b or c
+    // y = a < b and c or d
+    //
+    // The `or` discards a false `a` or comparison, so those jump to the last
+    // operand without keeping a value (JMPF, JMPGE), while the operand
+    // before the `or` keeps its value with JMPONT.
+    let source = decompile_frame(
+        2,
+        &[b"x", b"a", b"b", b"c", b"y", b"d"],
+        &[
+            u(Opcode::GetGlobal, 1),
+            s(Opcode::JumpFalse, 2),
+            u(Opcode::GetGlobal, 2),
+            s(Opcode::JumpOnTrue, 1),
+            u(Opcode::GetGlobal, 3),
+            u(Opcode::SetGlobal, 0),
+            u(Opcode::GetGlobal, 1),
+            u(Opcode::GetGlobal, 2),
+            s(Opcode::JumpGe, 2),
+            u(Opcode::GetGlobal, 3),
+            s(Opcode::JumpOnTrue, 1),
+            u(Opcode::GetGlobal, 5),
+            u(Opcode::SetGlobal, 4),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!("x = ((a and b) or c)\n", "y = (((a < b) and c) or d)\n")
+    );
+}
+
+#[test]
 fn reconstructs_while_loops_with_conditions_and_backward_exits() {
     // while a < 10 do a = a + 1 end
     // while a do if b then x = 1 end end
@@ -327,6 +361,94 @@ fn keeps_block_locals_across_break_stack_adjustments() {
 }
 
 #[test]
+fn separates_break_pops_merged_into_table_stores() {
+    // while a do local t = b if t then t.x = 1 break end t.x = 2 end
+    //
+    // The compiler merges the `OP_POP 1` of the `break` into the store at
+    // ip8 (B=4), so only the jump and the dead `nil` after it show that the
+    // local stays active. The store at ip14 takes the pop at the end of the
+    // loop body, where the local does go out of scope.
+    let source = decompile_frame(
+        4,
+        &[b"a", b"b", b"x"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 14),
+            u(Opcode::GetGlobal, 1),
+            u(Opcode::GetLocal, 0),
+            s(Opcode::JumpFalse, 6),
+            u(Opcode::GetLocal, 0),
+            u(Opcode::PushString, 2),
+            s(Opcode::PushInt, 1),
+            ab(Opcode::SetTable, 3, 4),
+            s(Opcode::Jump, 6),
+            u(Opcode::PushNil, 1),
+            u(Opcode::GetLocal, 0),
+            u(Opcode::PushString, 2),
+            s(Opcode::PushInt, 2),
+            ab(Opcode::SetTable, 3, 4),
+            s(Opcode::Jump, -16),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "while a do\n",
+            "    local c = b\n",
+            "    if c then\n",
+            "        c.x = 1\n",
+            "        break\n",
+            "    end\n",
+            "    c.x = 2\n",
+            "end\n",
+        )
+    );
+}
+
+#[test]
+fn separates_break_pops_merged_into_multiple_assignments() {
+    // while a do local t = b if t then t.x, a = 1, 2 break end end
+    //
+    // The store at ip10 already pops its value and the target's table and
+    // key (B=3), and the `break` adds one more (B=4).
+    let source = decompile_frame(
+        5,
+        &[b"a", b"b", b"x"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 13),
+            u(Opcode::GetGlobal, 1),
+            u(Opcode::GetLocal, 0),
+            s(Opcode::JumpFalse, 8),
+            u(Opcode::GetLocal, 0),
+            u(Opcode::PushString, 2),
+            s(Opcode::PushInt, 1),
+            s(Opcode::PushInt, 2),
+            u(Opcode::SetGlobal, 0),
+            ab(Opcode::SetTable, 3, 4),
+            s(Opcode::Jump, 3),
+            u(Opcode::PushNil, 1),
+            u(Opcode::Pop, 1),
+            s(Opcode::Jump, -15),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "while a do\n",
+            "    local c = b\n",
+            "    if c then\n",
+            "        c.x, a = 1, 2\n",
+            "        break\n",
+            "    end\n",
+            "end\n",
+        )
+    );
+}
+
+#[test]
 fn reconstructs_repeat_until_loops() {
     // repeat a = a + 1 until a > 10
     //
@@ -345,6 +467,71 @@ fn reconstructs_repeat_until_loops() {
         ],
     );
     assert_eq!(source, "repeat\n    a = (a + 1)\nuntil a > 10\n");
+}
+
+#[test]
+fn reconstructs_loops_at_the_start_of_a_repeat_body() {
+    // repeat while a do b = 1 end until c
+    //
+    // Both loops start at ip0. The `while` closes with the OP_JMP at ip4 and
+    // the `repeat`, which closes later, with the conditional jump at ip6.
+    let source = decompile_frame(
+        1,
+        &[b"a", b"b", b"c"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 3),
+            s(Opcode::PushInt, 1),
+            u(Opcode::SetGlobal, 1),
+            s(Opcode::Jump, -5),
+            u(Opcode::GetGlobal, 2),
+            s(Opcode::JumpFalse, -7),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "repeat\n",
+            "    while a do\n",
+            "        b = 1\n",
+            "    end\n",
+            "until c\n",
+        )
+    );
+
+    // repeat repeat a = 1 until b x = 1 until c and d
+    //
+    // All three conditional jumps return to ip0. The one at ip3 closes the
+    // inner loop; the other two form the condition of the outer one.
+    let source = decompile_frame(
+        1,
+        &[b"a", b"b", b"x", b"c", b"d"],
+        &[
+            s(Opcode::PushInt, 1),
+            u(Opcode::SetGlobal, 0),
+            u(Opcode::GetGlobal, 1),
+            s(Opcode::JumpFalse, -4),
+            s(Opcode::PushInt, 1),
+            u(Opcode::SetGlobal, 2),
+            u(Opcode::GetGlobal, 3),
+            s(Opcode::JumpFalse, -8),
+            u(Opcode::GetGlobal, 4),
+            s(Opcode::JumpFalse, -10),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "repeat\n",
+            "    repeat\n",
+            "        a = 1\n",
+            "    until b\n",
+            "    x = 1\n",
+            "until c and d\n",
+        )
+    );
 }
 
 #[test]
