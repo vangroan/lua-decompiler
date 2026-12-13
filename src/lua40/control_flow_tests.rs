@@ -589,6 +589,74 @@ fn reconstructs_numeric_and_table_for_loops() {
 }
 
 #[test]
+fn resolves_for_exits_threaded_through_following_jumps() {
+    // while a do for k, v in t do f() end end
+    //
+    // The `for` exit is the OP_JMP at ip7 that closes the `while`, so the
+    // prepare jump at ip3 goes straight to the loop head, ip0.
+    let source = decompile_frame(
+        4,
+        &[b"a", b"t", b"f"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 6),
+            u(Opcode::GetGlobal, 1),
+            s(Opcode::LForPrep, -4),
+            u(Opcode::GetGlobal, 2),
+            ab(Opcode::Call, 3, 0),
+            s(Opcode::LForLoop, -3),
+            s(Opcode::Jump, -8),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "while a do\n",
+            "    for b, c in t do\n",
+            "        f()\n",
+            "    end\n",
+            "end\n",
+        )
+    );
+
+    // if a then for i = 1, 2 do f() end else g() end
+    //
+    // The `for` exit is the OP_JMP at ip9 over the `else` block.
+    let source = decompile_frame(
+        4,
+        &[b"a", b"f", b"g"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 8),
+            s(Opcode::PushInt, 1),
+            s(Opcode::PushInt, 2),
+            s(Opcode::PushInt, 1),
+            s(Opcode::ForPrep, 6),
+            u(Opcode::GetGlobal, 1),
+            ab(Opcode::Call, 3, 0),
+            s(Opcode::ForLoop, -3),
+            s(Opcode::Jump, 2),
+            u(Opcode::GetGlobal, 2),
+            ab(Opcode::Call, 0, 0),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "if a then\n",
+            "    for b = 1, 2 do\n",
+            "        f()\n",
+            "    end\n",
+            "else\n",
+            "    g()\n",
+            "end\n",
+        )
+    );
+}
+
+#[test]
 fn declares_pending_locals_before_a_branch() {
     // local x = f()
     // if x then g() end

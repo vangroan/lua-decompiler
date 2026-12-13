@@ -35,7 +35,7 @@ const MISMATCHES_SHOWN: usize = 10;
 /// Lua sources whose compiled main chunks must survive a round trip.
 ///
 /// They cover each construct the decompiler reconstructs.
-const FIXTURES: [&str; 41] = [
+const FIXTURES: [&str; 42] = [
     // Statements and expressions.
     "x = 1 y = -2.5 z = \"text\\n\" w = nil",
     "x = (a + 1) * b / c ^ 2 - -d",
@@ -61,6 +61,7 @@ const FIXTURES: [&str; 41] = [
     "repeat while a do b = 1 end until c repeat while a do b = 1 end x = 2 until c and d",
     "repeat repeat a = 1 until b x = 1 until c or d repeat while 1 do a = 1 end until b",
     "for i = 1, 10 do f(i) end for i = 10, 1, -1 do f(i) end for k, v in t do f(k, v) end",
+    "while a do for i = 1, 2 do if b then break end end end if a then for k, v in t do f() end else g() end",
     // Functions, parameters and varargs.
     "function f(a, b) return a + b end function g() end",
     "function t.f(x) return x end function t:m(y) return self.v + y end",
@@ -410,12 +411,7 @@ fn round_trip_fixtures() {
 ///
 /// `round_trip_lua_test_suite` fails when one of them starts to pass or
 /// fails in another way, so that this list stays accurate.
-const SUITE_KNOWN_FAILURES: [(&str, &str); 1] = [
-    // A `for` loop ends an `if` branch that is followed by `else`. The
-    // compiler threads the exit of its OP_LFORPREP through the jump over the
-    // `else` block, which the parser does not recognize.
-    ("save.lua", "loop preparation jumps to"),
-];
+const SUITE_KNOWN_FAILURES: &[(&str, &str)] = &[];
 
 /// Round trip every script of the test suite that comes with Lua 4.0.
 #[test]

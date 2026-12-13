@@ -2257,27 +2257,35 @@ impl<'a> Parser<'a> {
         Ok(exit)
     }
 
-    /// Check a `for` loop's shape: the prepare instruction at `prep` jumps
-    /// to `exit`, right after the loop instruction, which jumps back to the
-    /// first body instruction. Return the loop instruction's position.
-    fn check_for_shape(&self, prep: Ip, exit: Ip, scope: Scope) -> Result<Ip> {
-        let back = exit.0.checked_sub(1).map(Ip).filter(|&back| back > prep);
-        let closes = back.is_some_and(|back| {
-            matches!(
-                (self.cfg.branch(prep), self.cfg.branch(back)),
-                (Some(Branch::ForPrep { .. }), Some(Branch::ForLoop { target }))
-                    | (Some(Branch::LForPrep { .. }), Some(Branch::LForLoop { target }))
-                    if target == prep.offset(1)
-            )
-        });
-        match back {
-            Some(back) if closes && exit <= scope.end => Ok(back),
-            _ => Error::new_parser(format!(
-                "loop preparation jumps to ip{exit}, which does not follow a matching \
-                 loop instruction in the enclosing block"
-            ))
-            .into(),
-        }
+    /// Check a `for` loop's shape and return the position of its loop
+    /// instruction, the one that jumps back to the first body instruction.
+    ///
+    /// The prepare instruction at `prep` jumps to `target`, the exit right
+    /// after the loop instruction. When the exit is an `OP_JMP`, such as the
+    /// end of a `while` body or the jump over an `else` block, the compiler
+    /// threads the prepare jump to that jump's own destination.
+    fn check_for_shape(&self, prep: Ip, target: Ip, scope: Scope) -> Result<Ip> {
+        let body = prep.offset(1);
+        self.cfg
+            .incoming(body)
+            .iter()
+            .copied()
+            .find(|&back| {
+                back > prep
+                    && back < scope.end
+                    && matches!(
+                        (self.cfg.branch(prep), self.cfg.branch(back)),
+                        (Some(Branch::ForPrep { .. }), Some(Branch::ForLoop { .. }))
+                            | (Some(Branch::LForPrep { .. }), Some(Branch::LForLoop { .. }))
+                    )
+                    && self.cfg.chain_reaches(back.offset(1), target)
+            })
+            .ok_or_else(|| {
+                Error::new_parser(format!(
+                    "loop preparation jumps to ip{target}, which does not follow a matching \
+                     loop instruction in the enclosing block"
+                ))
+            })
     }
 
     /// Bind the control locals of a `for` loop starting at `body`.
@@ -2335,11 +2343,12 @@ impl<'a> Parser<'a> {
     /// ```
     ///
     /// `fornum` pushes the step `1` when the source has none.
-    fn parse_numeric_for(&mut self, ip: Ip, exit: Ip, mode: Mode) -> Result<Ip> {
+    fn parse_numeric_for(&mut self, ip: Ip, target: Ip, mode: Mode) -> Result<Ip> {
         let Mode::Block(scope) = mode else {
             return Error::new_parser("for loop inside an expression").into();
         };
-        let back = self.check_for_shape(ip, exit, scope)?;
+        let back = self.check_for_shape(ip, target, scope)?;
+        let exit = back.offset(1);
         let mut values = self.pop_exprs(3)?.into_iter();
         let (Some(start), Some(limit), Some(step)) = (values.next(), values.next(), values.next())
         else {
@@ -2377,11 +2386,12 @@ impl<'a> Parser<'a> {
     /// ```text
     /// for k, v in t do A end    t; LFORPREP exit; A; LFORLOOP body; exit:
     /// ```
-    fn parse_generic_for(&mut self, ip: Ip, exit: Ip, mode: Mode) -> Result<Ip> {
+    fn parse_generic_for(&mut self, ip: Ip, target: Ip, mode: Mode) -> Result<Ip> {
         let Mode::Block(scope) = mode else {
             return Error::new_parser("for loop inside an expression").into();
         };
-        let back = self.check_for_shape(ip, exit, scope)?;
+        let back = self.check_for_shape(ip, target, scope)?;
+        let exit = back.offset(1);
         let table = self.pop_expr()?;
         self.promote_pending_locals(ip)?;
         let body_start = ip.offset(1);
