@@ -613,6 +613,82 @@ fn reconstructs_breaks_out_of_repeat_loops() {
 }
 
 #[test]
+fn wraps_breaks_and_returns_before_other_statements_in_blocks() {
+    // while a do do break end g() end
+    // do return 1 end g()
+    //
+    // Nothing in the bytecode shows the blocks, but Lua 4.0 only allows
+    // `break` and `return` at the end of one.
+    let source = decompile_frame(
+        1,
+        &[b"a", b"g"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 4),
+            s(Opcode::Jump, 3),
+            u(Opcode::GetGlobal, 1),
+            ab(Opcode::Call, 0, 0),
+            s(Opcode::Jump, -6),
+            s(Opcode::PushInt, 1),
+            u(Opcode::Return, 0),
+            u(Opcode::GetGlobal, 1),
+            ab(Opcode::Call, 0, 0),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "while a do\n",
+            "    do\n",
+            "        break\n",
+            "    end\n",
+            "    g()\n",
+            "end\n",
+            "do\n",
+            "    return 1\n",
+            "end\n",
+            "g()\n",
+        )
+    );
+}
+
+#[test]
+fn separates_the_nil_of_a_break_from_a_following_declaration() {
+    // while a do local t = 1 do break end local x end
+    //
+    // The dead nil of the `break` and the value of `x` share one
+    // `OP_PUSHNIL 2`, so `t` stays active and is popped along with `x`.
+    let source = decompile_frame(
+        2,
+        &[b"a"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 6),
+            s(Opcode::PushInt, 1),
+            u(Opcode::Pop, 1),
+            s(Opcode::Jump, 3),
+            u(Opcode::PushNil, 2),
+            u(Opcode::Pop, 2),
+            s(Opcode::Jump, -8),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "while a do\n",
+            "    local b = 1\n",
+            "    do\n",
+            "        break\n",
+            "    end\n",
+            "    local c = nil\n",
+            "end\n",
+        )
+    );
+}
+
+#[test]
 fn reconstructs_loops_at_the_start_of_a_repeat_body() {
     // repeat while a do b = 1 end until c
     //

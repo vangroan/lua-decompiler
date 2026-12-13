@@ -1022,7 +1022,7 @@ impl<'a> Parser<'a> {
 
         let nodes = self.take_nodes(first, ip)?;
         self.unbind_locals(count);
-        self.emit_node(first.ip, Node::Stmt(Stmt::Block(Block { nodes })))
+        self.emit_node(first.ip, Node::Stmt(Stmt::Block(block_of(nodes))))
     }
 
     fn parse_binary_op(&mut self, ip: Ip, op: BinOp) -> Result<()> {
@@ -1344,8 +1344,7 @@ impl<'a> Parser<'a> {
         if count > 0 {
             let break_pops = self
                 .break_pops_after(store, mode)
-                .map(|(break_pops, _)| break_pops)
-                .filter(|&break_pops| break_pops <= count);
+                .map(|(break_pops, _)| break_pops.min(count));
             if let Some(break_pops) = break_pops {
                 if break_pops < count {
                     self.parse_pop(store, count - break_pops, mode)?;
@@ -1811,14 +1810,15 @@ impl<'a> Parser<'a> {
         self.promote_stack_locals(top, ip)
     }
 
-    /// Collect the statements emitted in `[start, end)` into a block.
+    /// Collect the statements emitted in `[start, end)` into a block (see
+    /// [`block_of`]).
     fn collect_block(&mut self, start: Ip, end: Ip) -> Block {
         let nodes = self
             .nodes
             .get_mut(start.as_usize()..end.as_usize())
             .map(|slots| slots.iter_mut().flat_map(std::mem::take).collect())
             .unwrap_or_default();
-        Block { nodes }
+        block_of(nodes)
     }
 
     /// Parse a nested block in `[start, end)` and check that it leaves the
@@ -1922,13 +1922,22 @@ impl<'a> Parser<'a> {
 
     /// Parse the `break` right after the `OP_POP popped` at `ip`, if the pop
     /// belongs to one (see [`Self::break_pops_after`]).
+    ///
+    /// The compiler merges an `OP_PUSHNIL` into one just before it. The dead
+    /// `OP_PUSHNIL` of the `break` can therefore push more than `popped`
+    /// values: `do break end local x` adds one. The rest are the values of
+    /// the next statement.
     fn parse_break_after_pop(&mut self, ip: Ip, popped: u32, mode: Mode) -> Result<Option<Ip>> {
         match self.break_pops_after(ip, mode) {
-            Some((count, target)) if count == popped => {
+            Some((count, target)) if count >= popped => {
                 let jump = ip.offset(1);
-                self.parse_break(jump, target, mode, popped)
-                    .map(Some)
-                    .map_err(|error| error.at(self.location(jump)))
+                let next = self
+                    .parse_break(jump, target, mode, popped)
+                    .map_err(|error| error.at(self.location(jump)))?;
+                if count > popped {
+                    self.parse_push_nil(jump.offset(1), count - popped)?;
+                }
+                Ok(Some(next))
             }
             _ => Ok(None),
         }
@@ -2462,6 +2471,31 @@ impl<'a> Parser<'a> {
         )?;
         Ok(exit)
     }
+}
+
+/// Build a block from its statements.
+///
+/// Lua 4.0 allows `break` and `return` only as the last statement of a block
+/// (`chunk` in `lparser.c`). One that has statements after it must have been
+/// the end of a nested block. Without locals, that block leaves no trace in
+/// the bytecode, so the statement gets a `do ... end` of its own:
+///
+/// ```lua
+/// while a do do f() break end g() end
+/// while a do f() do break end g() end
+/// ```
+fn block_of(mut nodes: Vec<Node>) -> Block {
+    if let Some((_, earlier)) = nodes.split_last_mut() {
+        for node in earlier {
+            if let Node::Stmt(stmt @ (Stmt::Break | Stmt::Return(_))) = node {
+                let inner = std::mem::replace(stmt, Stmt::Break);
+                *stmt = Stmt::Block(Block {
+                    nodes: vec![Node::Stmt(inner)],
+                });
+            }
+        }
+    }
+    Block { nodes }
 }
 
 /// Build the expression of a boolean tree from its atoms' expressions and
