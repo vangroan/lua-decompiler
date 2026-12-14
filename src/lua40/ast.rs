@@ -26,6 +26,14 @@ pub fn is_lua_name(text: &str) -> bool {
         && !RESERVED_WORDS.contains(&text)
 }
 
+/// Return the bytes of a Lua string as a bare Lua 4.0 name, if
+/// [`is_lua_name`] accepts them.
+pub fn as_lua_name(bytes: &[u8]) -> Option<&str> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .filter(|text| is_lua_name(text))
+}
+
 /// Abstract syntax tree of one decompiled function.
 ///
 /// For the main chunk, `params` is empty and `is_vararg` is false.
@@ -272,7 +280,9 @@ pub enum Lit {
     Nil,
     Int(i32),
     Num(f64),
-    Str(String),
+    /// String as raw bytes: Lua 4.0 strings have no encoding and may hold
+    /// any byte, such as text in a Windows code page.
+    Str(Vec<u8>),
 }
 
 #[derive(Debug)]

@@ -35,13 +35,15 @@ const MISMATCHES_SHOWN: usize = 10;
 /// Lua sources whose compiled main chunks must survive a round trip.
 ///
 /// They cover each construct the decompiler reconstructs.
-const FIXTURES: [&str; 49] = [
+const FIXTURES: [&str; 51] = [
     // Statements and expressions.
     "x = 1 y = -2.5 z = \"text\\n\" w = nil",
     "x = (a + 1) * b / c ^ 2 - -d",
     "local a = 1 local b = a + 2 print(a, b)",
     "t = {1, 2, 3; x = 4, [\"y z\"] = 5} t.a.b = t[1] obj:method(t.x, 2)",
     "s = a .. b",
+    "x = (-2) ^ 2 y = (-2.5) ^ -2 z = -2 ^ 2 w = -(-2.5) v = a ^ -b - -2.5 u = (-a) ^ (-2) ^ b",
+    "s = \"caf\\233\" .. \"\\195\\169\" .. \"\\194\\1332\" .. \"\\0001\\2552\" t[\"\\233\"] = {[\"\\255\"] = 1}",
     // Conditions.
     "if a then x = 1 elseif b then x = 2 else x = 3 end",
     "if a then if b then x = 1 end else x = 2 end",
@@ -182,6 +184,7 @@ struct Bytecode {
     is_vararg: bool,
     max_stack: u32,
     ops: Vec<String>,
+    /// String constants, with bytes that are not printable ASCII escaped.
     strings: Vec<String>,
     /// Number constants as bit patterns, so that equality is exact.
     numbers: Vec<u64>,
@@ -195,7 +198,12 @@ impl Bytecode {
             is_vararg: proto.is_vararg,
             max_stack: proto.max_stack,
             ops: proto.ops.iter().map(ToString::to_string).collect(),
-            strings: proto.constants.strings.to_vec(),
+            strings: proto
+                .constants
+                .strings
+                .iter()
+                .map(|string| string.escape_ascii().to_string())
+                .collect(),
             numbers: proto
                 .constants
                 .numbers
