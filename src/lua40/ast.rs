@@ -450,7 +450,9 @@ impl BinOp {
 impl Expr {
     /// Build the logical negation of the expression, consuming it.
     ///
-    /// Comparisons are inverted and a `not` is removed rather than doubled.
+    /// Comparisons are inverted. A `not` is doubled rather than removed,
+    /// because `not not x` is `1` or `nil` while `x` can be any value: they
+    /// differ in `y = not not x or z`.
     pub fn negate(self) -> Expr {
         match self {
             Expr::Binary(mut binary) => match binary.op.negated_comparison() {
@@ -463,7 +465,6 @@ impl Expr {
                     rhs: Expr::Binary(binary),
                 })),
             },
-            Expr::Unary(unary) if matches!(unary.op, UnaryOp::Not) => unary.rhs,
             expr => Expr::Unary(Box::new(UnaryExpr {
                 op: UnaryOp::Not,
                 rhs: expr,
