@@ -45,6 +45,7 @@ control-flow offsets are part of the implementation contract.
 - `src/lua40/round_trip_tests.rs` - ignored tests that recompile decompiled
   source with `luac40` and compare bytecode.
 - `src/bin/luad.rs` - `luad` command-line entry point.
+- `tests/cli.rs` - tests that run the `luad` executable.
 - `tools/luac40/` - workspace member that builds the reference Lua 4.0 compiler
   (`luac`) from `vendor/lua40` with the `cc` crate. It needs a C compiler, so it
   is not a default member; the binary lands in `target/` and is never committed.
@@ -369,6 +370,7 @@ For CLI validation:
 
 ```powershell
 cargo run --bin luad -- <path-to-lua-40-chunk>
+cargo run --bin luad -- --batch data/aquanox
 ```
 
 ## Review checklist
