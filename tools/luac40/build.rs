@@ -5,7 +5,7 @@
 //! the objects directly matters because `luac/stubs.c` replaces some core
 //! functions (`lua_open`, `lua_error`, ...) that `luac` does not need in
 //! full. The linker then takes those definitions from the stubs and does not
-//! pull them from the library.
+//! pull them from the library, provided that it reads the objects first.
 //!
 //! `luac.c` defines `main`; it is renamed to `luac_main` so that the Rust
 //! entry point in `src/main.rs` can call it.
@@ -55,7 +55,10 @@ fn main() {
 
     let mut core = cc::Build::new();
     base(&mut core);
-    core.files(CORE_SOURCES.iter().map(|file| src.join(file)))
+    // `compile` would tell Cargo to link the library, which then comes before
+    // the `luac` objects on Linux. It is linked after them below instead.
+    core.cargo_metadata(false)
+        .files(CORE_SOURCES.iter().map(|file| src.join(file)))
         .compile("lua40core");
 
     let mut tool = cc::Build::new();
@@ -64,11 +67,19 @@ fn main() {
         .define("main", "luac_main")
         .files(LUAC_SOURCES.iter().map(|file| luac.join(file)));
     for object in tool.compile_intermediates() {
-        link_object(&object);
+        link_file(&object);
     }
+    // `cc` names the library as the target's linker expects it.
+    let library = if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        "lua40core.lib"
+    } else {
+        "liblua40core.a"
+    };
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("set by Cargo"));
+    link_file(&out.join(library));
 }
 
-/// Link an object file into the binary unconditionally.
-fn link_object(object: &Path) {
-    println!("cargo:rustc-link-arg-bins={}", object.display());
+/// Pass an object file or library to the linker, after those passed before it.
+fn link_file(file: &Path) {
+    println!("cargo:rustc-link-arg-bins={}", file.display());
 }
