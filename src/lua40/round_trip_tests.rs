@@ -35,7 +35,7 @@ const MISMATCHES_SHOWN: usize = 10;
 /// Lua sources whose compiled main chunks must survive a round trip.
 ///
 /// They cover each construct the decompiler reconstructs.
-const FIXTURES: [&str; 51] = [
+const FIXTURES: [&str; 53] = [
     // Statements and expressions.
     "x = 1 y = -2.5 z = \"text\\n\" w = nil",
     "x = (a + 1) * b / c ^ 2 - -d",
@@ -47,6 +47,8 @@ const FIXTURES: [&str; 51] = [
     // Conditions.
     "if a then x = 1 elseif b then x = 2 else x = 3 end",
     "if a then if b then x = 1 end else x = 2 end",
+    "while z do if a then f() elseif b and c then local x = f() g(x) elseif d then while e do h() end elseif not e then break end end",
+    "if a then f() else while b do g() end end if a then f() else if b then g() end h() end if a then f() else x = b and c if x then g() end end if a then f() elseif f(b and c) then g() end",
     "if a and b or c then x = 1 end if not a then x = 2 end",
     "if a == 1 or a ~= b and a < c then f() end if a <= 1 and a > 2 or a >= 3 then g() end",
     "x = a and b y = a or b z = a < b w = not a or not b",

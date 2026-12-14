@@ -352,19 +352,16 @@ impl<'a> Cfg<'a> {
     }
 
     /// Look up the memoized end of the value cluster starting with the jump
-    /// at `first` above depth `base`, computing it with `compute` once.
-    pub(super) fn value_end_memo(
-        &self,
-        first: Ip,
-        base: u32,
-        compute: impl FnOnce() -> Option<Ip>,
-    ) -> Option<Ip> {
-        if let Some(&end) = self.value_ends.borrow().get(&(first, base)) {
-            return end;
-        }
-        let end = compute();
+    /// at `first` above depth `base`. The outer option is `None` when
+    /// [`Self::memoize_value_end`] has not recorded it yet.
+    pub(super) fn memoized_value_end(&self, first: Ip, base: u32) -> Option<Option<Ip>> {
+        self.value_ends.borrow().get(&(first, base)).copied()
+    }
+
+    /// Record the end of the value cluster starting with the jump at `first`
+    /// above depth `base`, or that there is no such cluster.
+    pub(super) fn memoize_value_end(&self, first: Ip, base: u32, end: Option<Ip>) {
         self.value_ends.borrow_mut().insert((first, base), end);
-        end
     }
 
     /// Last backward `OP_JMP` to `head` from inside `[head, end)`, which

@@ -49,10 +49,10 @@ use std::rc::Rc;
 
 use super::ast::{
     as_lua_name, is_lua_name, Assign, BinExpr, BinOp, Block, Call, Expr, Field, FuncName, Function,
-    FunctionStmt, GenericFor, Ident, IfBlock, Index, Lit, LocalVar, Node, NumericFor, RepeatLoop,
-    Stmt, Syntax, TableCons, UnaryExpr, UnaryOp, Var, WhileLoop,
+    FunctionStmt, GenericFor, Ident, IfBlock, IfClause, Index, Lit, LocalVar, Node, NumericFor,
+    RepeatLoop, Stmt, Syntax, TableCons, UnaryExpr, UnaryOp, Var, WhileLoop,
 };
-use super::branch::{self, Atom, BoolTree, Shape, ValueTail};
+use super::branch::{self, Atom, BoolNode, BoolTree, Shape, ValueTail};
 use super::cfg::{Branch, Cfg, Ip, Test, MULT_RET};
 use super::decoder::{Op, Proto};
 use crate::errors::{Error, Result};
@@ -63,6 +63,16 @@ use crate::errors::{Error, Result};
 /// `MAXSTACK / 4` = 62 for the stock `MAXSTACK` of 250. `OP_SETLIST A B`
 /// stores its values starting at index `A * LFIELDS_PER_FLUSH + 1`.
 const LFIELDS_PER_FLUSH: u32 = 62;
+
+/// Deepest nesting of blocks, functions and conditions inside expressions
+/// that is parsed.
+///
+/// The parser calls itself for each level, so without a limit a chunk could
+/// overflow the call stack. Lua 4.0 has no such limit, but no readable
+/// source comes close to this one, which Lua 5 also uses. Chains that are
+/// long rather than nested, such as `elseif` clauses and `a + b + c`, do not
+/// count.
+const MAX_NESTING: usize = 200;
 
 const ASCII_CHARS: [u8; 26] = *b"abcdefghijklmnopqrstuvwxyz";
 
@@ -107,6 +117,9 @@ pub struct Parser<'a> {
 
     /// namer for local variables.
     local_namer: Namer,
+
+    /// Nesting level of the code being parsed, counted from the main chunk.
+    nesting: usize,
 }
 
 /// Loop enclosing the code being parsed.
@@ -222,6 +235,27 @@ struct Local {
     declared: Option<NodePosition>,
 }
 
+/// Blocks of an `if` statement. Each range includes its start, but not its
+/// end.
+#[derive(Debug, Clone, Copy)]
+struct IfRanges {
+    then: (Ip, Ip),
+    else_: Option<(Ip, Ip)>,
+    /// Instruction after the statement.
+    end: Ip,
+}
+
+/// An `if` statement that forms the whole `else` block of another one.
+struct ElseIf {
+    /// Conditional jump that ends the first atom of the condition.
+    first: Ip,
+    /// Operand-stack depth below the condition.
+    base: u32,
+    atoms: Vec<Atom>,
+    tree: BoolTree,
+    ranges: IfRanges,
+}
+
 /// Position of a syntax node in the parser's node buffer.
 ///
 /// The locals of one declaration, as in `local a, b = f()`, share it.
@@ -292,6 +326,7 @@ impl<'a> Parser<'a> {
             local_end: 0,
             locals: vec![],
             local_namer: Namer::new(&ASCII_CHARS, reserved, outer),
+            nesting: 0,
         }
     }
 
@@ -401,6 +436,37 @@ impl<'a> Parser<'a> {
         scope: Scope,
         skip_loop_head: Option<Ip>,
     ) -> Result<()> {
+        self.with_nesting(start, |parser| {
+            parser.parse_statement_list(start, scope, skip_loop_head)
+        })
+    }
+
+    /// Run `parse` one nesting level deeper, or fail at `start` if that
+    /// exceeds [`MAX_NESTING`].
+    fn with_nesting(
+        &mut self,
+        start: Ip,
+        parse: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        if self.nesting >= MAX_NESTING {
+            return Error::new_parser(format!(
+                "code is nested more than {MAX_NESTING} levels deep"
+            ))
+            .at(self.location(start))
+            .into();
+        }
+        self.nesting += 1;
+        let result = parse(self);
+        self.nesting -= 1;
+        result
+    }
+
+    fn parse_statement_list(
+        &mut self,
+        start: Ip,
+        scope: Scope,
+        skip_loop_head: Option<Ip>,
+    ) -> Result<()> {
         let mut ip = start;
         while ip < scope.end {
             let looped = if skip_loop_head != Some(ip) {
@@ -430,9 +496,12 @@ impl<'a> Parser<'a> {
     /// Parse the instructions of an expression in `[start, end)`.
     fn parse_expression(&mut self, start: Ip, end: Ip) -> Result<()> {
         let mut ip = start;
-        while ip < end {
-            ip = self.parse_instruction(ip, Mode::Expr)?;
-        }
+        self.with_nesting(start, |parser| {
+            while ip < end {
+                ip = parser.parse_instruction(ip, Mode::Expr)?;
+            }
+            Ok(())
+        })?;
         if ip != end {
             return Error::new_parser(format!("expression runs past its end at ip{end}"))
                 .at(self.location(ip))
@@ -943,7 +1012,7 @@ impl<'a> Parser<'a> {
         let mut upvalues = Vec::with_capacity(count);
         for (index, value) in captured.into_iter().enumerate() {
             let read_by = self.cfg.op(value.origin);
-            match value.slot {
+            match &value.slot {
                 Slot::Expr(Expr::Access(name))
                     if matches!(read_by, Some(Op::GetLocal { .. } | Op::GetGlobal { .. })) =>
                 {
@@ -962,14 +1031,15 @@ impl<'a> Parser<'a> {
 
         let mut outer = self.local_namer.outer.clone();
         outer.extend(self.locals.iter().map(|local| local.name.clone()));
-        let function = Parser::nested(
+        let mut parser = Parser::nested(
             nested,
             format!("{}.kproto[{prototype_id}]", self.path),
             upvalues,
             Rc::clone(&self.reserved),
             outer,
-        )
-        .parse_function()?;
+        );
+        parser.nesting = self.nesting;
+        let function = parser.parse_function()?;
         self.push_expr(ip, Expr::Function(Box::new(function)))
     }
 
@@ -1979,14 +2049,7 @@ impl<'a> Parser<'a> {
                     Mode::Block(scope) => scope.end,
                     _ => self.cfg.end(),
                 };
-                let loop_exit = self.loops.last().map(|frame| frame.exit);
-                // The tests of nested `if`s may read as one condition. An
-                // `else` block that belongs to a test before the last one
-                // shows that another `if` starts after that test.
-                branch::discover(&self.cfg, ip, base, |atoms, _, exit| {
-                    let earlier = atoms.split_last().map_or(atoms, |(_, earlier)| earlier);
-                    !self.any_owns_else(earlier, end, exit, loop_exit)
-                })?
+                self.discover_cluster(ip, base, end)?
             }
         };
         match shape {
@@ -1995,7 +2058,7 @@ impl<'a> Parser<'a> {
                 tree,
                 tail,
                 end,
-            } => self.parse_value_cluster(&atoms, &tree, tail, end, base),
+            } => self.parse_value_cluster(atoms, tree, tail, end, base),
             Shape::Statement {
                 atoms,
                 tree,
@@ -2007,7 +2070,11 @@ impl<'a> Parser<'a> {
                 };
                 let exprs = self.parse_atoms(&atoms, base, true)?;
                 let cond = build_tree(&tree, exprs, None)?;
-                self.parse_if_or_until(ip, cond, body, exit, scope)
+                if body <= scope.end && scope.until_head == Some(exit) {
+                    return self.parse_until(cond, body, scope);
+                }
+                let ranges = self.if_ranges(body, exit, scope)?;
+                self.parse_if(ip, cond, ranges)
             }
         }
     }
@@ -2052,37 +2119,90 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse a value cluster and push its expression; return its end.
+    ///
+    /// The trailing value of `a and b and c` is the cluster `b and c`, and so
+    /// on. Clusters that end a trailing value are parsed in a loop, so that
+    /// the length of such a chain is not limited by [`MAX_NESTING`].
     fn parse_value_cluster(
         &mut self,
-        atoms: &[Atom],
-        tree: &BoolTree,
-        tail: ValueTail,
+        mut atoms: Vec<Atom>,
+        mut tree: BoolTree,
+        mut tail: ValueTail,
         end: Ip,
         base: u32,
     ) -> Result<Ip> {
-        let exprs = self.parse_atoms(atoms, base, false)?;
-        let tail_expr = match tail {
-            ValueTail::Boolean { .. } => None,
-            ValueTail::Value {
-                start,
-                end: value_end,
-            }
-            | ValueTail::ValueThenBoolean {
-                start,
-                jump: value_end,
-            } => {
-                self.parse_expression(start, value_end)?;
-                self.check_depth(base + 1, value_end)?;
-                Some(self.pop_expr()?)
-            }
-        };
-        let expr = build_tree(tree, exprs, tail_expr)?;
         let origin = atoms
             .first()
             .map(|atom| atom.jump)
             .ok_or_else(|| Error::new_parser("value cluster has no atoms"))?;
-        self.push_expr(origin, expr)?;
+        // Clusters whose trailing value is being parsed, outermost first.
+        let mut enclosing = Vec::new();
+        let mut value = loop {
+            let exprs = self.parse_atoms(&atoms, base, false)?;
+            let (start, value_end) = match tail {
+                ValueTail::Boolean { .. } => break build_tree(&tree, exprs, None)?,
+                ValueTail::Value { start, end } => (start, end),
+                ValueTail::ValueThenBoolean { start, jump } => (start, jump),
+            };
+            match self.parse_trailing_value(start, value_end, base)? {
+                Some(nested) => {
+                    enclosing.push((tree, exprs));
+                    (atoms, tree, tail) = nested;
+                }
+                None => {
+                    self.check_depth(base + 1, value_end)?;
+                    let value = self.pop_expr()?;
+                    break build_tree(&tree, exprs, Some(value))?;
+                }
+            }
+        };
+        while let Some((tree, exprs)) = enclosing.pop() {
+            value = build_tree(&tree, exprs, Some(value))?;
+        }
+        self.push_expr(origin, value)?;
         Ok(end)
+    }
+
+    /// Parse the trailing value of a cluster, in `[start, end)` above depth
+    /// `base`.
+    ///
+    /// When the value is itself a cluster, stop at its first jump, with the
+    /// operands of that jump on the operand stack, and return the cluster.
+    fn parse_trailing_value(
+        &mut self,
+        start: Ip,
+        end: Ip,
+        base: u32,
+    ) -> Result<Option<(Vec<Atom>, BoolTree, ValueTail)>> {
+        let mut ip = start;
+        while ip < end {
+            if let Some(Branch::Cond { test, .. }) = self.cfg.branch(ip) {
+                if self.depth()?.checked_sub(test.operands()) == Some(base) {
+                    // Any error is found again, and reported, below.
+                    if let Ok(Shape::Value {
+                        atoms,
+                        tree,
+                        tail,
+                        end: cluster_end,
+                    }) = self.discover_cluster(ip, base, self.cfg.end())
+                    {
+                        if cluster_end == end {
+                            return Ok(Some((atoms, tree, tail)));
+                        }
+                    }
+                }
+            }
+            self.with_nesting(ip, |parser| {
+                ip = parser.parse_instruction(ip, Mode::Expr)?;
+                Ok(())
+            })?;
+        }
+        if ip != end {
+            return Error::new_parser(format!("expression runs past its end at ip{end}"))
+                .at(self.location(ip))
+                .into();
+        }
+        Ok(None)
     }
 
     /// Check whether an `else` block that starts with a `break` belongs to the
@@ -2095,46 +2215,38 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Reconstruct the statement whose condition `cond` holds when control
-    /// reaches `body` and fails when it reaches `exit`.
-    ///
-    /// In the body of a `repeat` loop, a condition that fails back to the
-    /// loop head is the `until` condition. Otherwise it is an `if`:
+    /// Keep the `until` condition of a `repeat` loop, a condition in the loop
+    /// body that fails back to the loop head and holds at `body`.
+    fn parse_until(&mut self, cond: Expr, body: Ip, scope: Scope) -> Result<Ip> {
+        if body != scope.end {
+            return Error::new_parser(format!(
+                "repeat condition ends at ip{body}, before the end of the loop at ip{}",
+                scope.end
+            ))
+            .into();
+        }
+        self.until = Some(cond);
+        Ok(body)
+    }
+
+    /// Find the blocks of the `if` statement whose condition holds when
+    /// control reaches `body` and fails when it reaches `exit`:
     ///
     /// ```text
     /// if c then A end           c; A; exit:
     /// if c then A else B end    c; A; JMP end; exit: B; end:
     /// ```
     ///
-    /// `elseif` is an `if` that forms the whole `else` block. Jumps to an
-    /// `OP_JMP` are threaded to that jump's target, so `exit` or `end` may
-    /// lie past the enclosing block, or before it in a loop; they are then
-    /// resolved through the jump that closes the enclosing block.
-    fn parse_if_or_until(
-        &mut self,
-        at: Ip,
-        cond: Expr,
-        body: Ip,
-        exit: Ip,
-        scope: Scope,
-    ) -> Result<Ip> {
+    /// Jumps to an `OP_JMP` are threaded to that jump's target, so `exit` or
+    /// `end` may lie past the enclosing block, or before it in a loop; they
+    /// are then resolved through the jump that closes the enclosing block.
+    fn if_ranges(&self, body: Ip, exit: Ip, scope: Scope) -> Result<IfRanges> {
         if body > scope.end {
             return Error::new_parser(format!(
                 "condition runs past the end of its block at ip{}",
                 scope.end
             ))
             .into();
-        }
-        if scope.until_head == Some(exit) {
-            if body != scope.end {
-                return Error::new_parser(format!(
-                    "repeat condition ends at ip{body}, before the end of the loop at ip{}",
-                    scope.end
-                ))
-                .into();
-            }
-            self.until = Some(cond);
-            return Ok(body);
         }
 
         // A `repeat` body is followed by the `until` condition, which ends at
@@ -2172,7 +2284,7 @@ impl<'a> Parser<'a> {
                 Some(Branch::Jump { target }) => Some((jump, target)),
                 _ => None,
             });
-        let (then_end, else_range, if_end) = match escape {
+        let (then_end, else_range, end) = match escape {
             Some((jump, target)) if exit <= target && target <= end => {
                 (jump, Some((exit, target)), target)
             }
@@ -2184,17 +2296,98 @@ impl<'a> Parser<'a> {
             }
             _ => (exit, None, exit),
         };
+        Ok(IfRanges {
+            then: (body, then_end),
+            else_: else_range,
+            end,
+        })
+    }
 
-        let then = self.parse_branch(body, then_end)?;
-        let else_ = match else_range {
-            Some((start, else_end)) => Some(self.parse_branch(start, else_end)?),
-            None => None,
+    /// Parse the blocks of an `if` statement whose condition `cond` has been
+    /// parsed, and emit the statement at `at`.
+    ///
+    /// `elseif` is an `if` that forms the whole `else` block. Its clauses are
+    /// parsed in a loop, so that the length of the chain is not limited by
+    /// [`MAX_NESTING`].
+    fn parse_if(&mut self, at: Ip, cond: Expr, ranges: IfRanges) -> Result<Ip> {
+        let if_end = ranges.end;
+        let mut clauses = Vec::new();
+        let (mut cond, mut ranges) = (cond, ranges);
+        let else_ = loop {
+            let (body, then_end) = ranges.then;
+            let then = self.parse_branch(body, then_end)?;
+            clauses.push(IfClause { cond, then });
+            let Some((start, else_end)) = ranges.else_ else {
+                break None;
+            };
+            let Some(elseif) = self.find_elseif(start, else_end)? else {
+                break Some(self.parse_branch(start, else_end)?);
+            };
+            self.parse_expression(start, elseif.first)?;
+            let exprs = self.parse_atoms(&elseif.atoms, elseif.base, true)?;
+            cond = build_tree(&elseif.tree, exprs, None)?;
+            ranges = elseif.ranges;
         };
         self.emit_node(
             at,
-            Node::Stmt(Stmt::If(Box::new(IfBlock { cond, then, else_ }))),
+            Node::Stmt(Stmt::If(Box::new(IfBlock { clauses, else_ }))),
         )?;
         Ok(if_end)
+    }
+
+    /// Find the `if` statement that forms the whole `else` block in
+    /// `[start, end)`, if there is one.
+    ///
+    /// This only looks at the instructions. When the block is anything else,
+    /// or is malformed, the caller parses it as an ordinary block.
+    fn find_elseif(&self, start: Ip, end: Ip) -> Result<Option<ElseIf>> {
+        // A loop that starts here may begin with a condition too.
+        let starts_loop = self.cfg.while_back_jump(start, end).is_some()
+            || self.cfg.repeat_back_jumps(start, end).next().is_some();
+        let base = self.depth()?;
+        let Some(first) =
+            branch::first_atom(&self.cfg, start, base).filter(|&first| !starts_loop && first < end)
+        else {
+            return Ok(None);
+        };
+        let Ok(Shape::Statement {
+            atoms,
+            tree,
+            body,
+            exit,
+        }) = self.discover_cluster(first, base, end)
+        else {
+            return Ok(None);
+        };
+        let scope = Scope {
+            start,
+            end,
+            until_head: None,
+        };
+        Ok(self
+            .if_ranges(body, exit, scope)
+            .ok()
+            .filter(|ranges| ranges.end == end)
+            .map(|ranges| ElseIf {
+                first,
+                base,
+                atoms,
+                tree,
+                ranges,
+            }))
+    }
+
+    /// Discover the cluster whose first jump is `first`, in a block that ends
+    /// at `end`.
+    fn discover_cluster(&self, first: Ip, base: u32, end: Ip) -> Result<Shape> {
+        let loop_exit = self.loops.last().map(|frame| frame.exit);
+        // The tests of nested `if`s may read as one condition. An `else`
+        // block that belongs to a test before the last one shows that another
+        // `if` starts after that test.
+        branch::discover(&self.cfg, first, base, |atoms, _, exit| {
+            let earlier = atoms.split_last().map_or(atoms, |(_, earlier)| earlier);
+            !self.any_owns_else(earlier, end, exit, loop_exit)
+        })
     }
 
     /// Parse the loop starting at `head`, if `head` is the target of a
@@ -2543,33 +2736,38 @@ fn block_of(mut nodes: Vec<Node>) -> Block {
 
 /// Build the expression of a boolean tree from its atoms' expressions and
 /// the trailing value of a value cluster.
-fn build_tree(tree: &BoolTree, atoms: Vec<Expr>, tail: Option<Expr>) -> Result<Expr> {
-    fn build(tree: &BoolTree, atoms: &mut [Option<Expr>], tail: &mut Option<Expr>) -> Result<Expr> {
-        let binary = |op, lhs, rhs| Expr::Binary(Box::new(BinExpr { op, lhs, rhs }));
-        Ok(match tree {
-            BoolTree::Atom(index) => atoms
+fn build_tree(tree: &BoolTree, atoms: Vec<Expr>, mut tail: Option<Expr>) -> Result<Expr> {
+    let mut atoms: Vec<Option<Expr>> = atoms.into_iter().map(Some).collect();
+    let mut operands = Vec::new();
+    let err_missing_operand = || Error::new_parser("condition operator has no operand");
+    for node in tree.postfix() {
+        let expr = match node {
+            BoolNode::Atom(index) => atoms
                 .get_mut(*index)
                 .and_then(Option::take)
                 .ok_or_else(|| Error::new_parser(format!("condition atom {index} is missing")))?,
-            BoolTree::Tail => tail
+            BoolNode::Tail => tail
                 .take()
                 .ok_or_else(|| Error::new_parser("value condition has no trailing value"))?,
-            BoolTree::Not(inner) => build(inner, atoms, tail)?.negate(),
-            BoolTree::And(lhs, rhs) => binary(
-                BinOp::And,
-                build(lhs, atoms, tail)?,
-                build(rhs, atoms, tail)?,
-            ),
-            BoolTree::Or(lhs, rhs) => binary(
-                BinOp::Or,
-                build(lhs, atoms, tail)?,
-                build(rhs, atoms, tail)?,
-            ),
-        })
+            BoolNode::Not => operands
+                .pop()
+                .map(Expr::negate)
+                .ok_or_else(err_missing_operand)?,
+            BoolNode::And | BoolNode::Or => {
+                let (Some(rhs), Some(lhs)) = (operands.pop(), operands.pop()) else {
+                    return Err(err_missing_operand());
+                };
+                let op = if *node == BoolNode::And {
+                    BinOp::And
+                } else {
+                    BinOp::Or
+                };
+                Expr::Binary(Box::new(BinExpr { op, lhs, rhs }))
+            }
+        };
+        operands.push(expr);
     }
-    let mut atoms: Vec<Option<Expr>> = atoms.into_iter().map(Some).collect();
-    let mut tail = tail;
-    build(tree, &mut atoms, &mut tail)
+    operands.pop().ok_or_else(err_missing_operand)
 }
 
 /// Check whether an instruction stores a value into a variable or field.
@@ -2589,41 +2787,44 @@ fn is_store(op: &Op) -> bool {
 /// method definition `function name:key()`, which declares that parameter
 /// implicitly. A stripped chunk never names a parameter `self`, because
 /// generated names avoid it.
-fn assignment(target: Var, rhs: Expr) -> Stmt {
-    let Expr::Function(mut func) = rhs else {
+fn assignment(target: Var, mut rhs: Expr) -> Stmt {
+    let (Expr::Function(func), Some((base, key))) = (&mut rhs, function_target(&target)) else {
         return Stmt::Assign(Box::new(Assign {
             targets: vec![target],
             values: vec![rhs],
         }));
     };
-    let name = match target {
-        Var::Name(name) => FuncName::Name(name),
-        Var::Index(index) => match *index {
-            Index {
-                table: Expr::Access(table),
-                key: Expr::Literal(Lit::Str(key)),
-            } if as_lua_name(&key).is_some() => {
-                let key = Ident::new(String::from_utf8_lossy(&key));
-                if func
-                    .params
-                    .first()
-                    .is_some_and(|param| param.as_str() == "self")
-                {
-                    func.params.remove(0);
-                    FuncName::Method { table, key }
-                } else {
-                    FuncName::Field { table, key }
-                }
+    let mut func = std::mem::take(&mut **func);
+    let name = match key {
+        None => FuncName::Name(base),
+        Some(key) => {
+            let has_self = func
+                .params
+                .first()
+                .is_some_and(|param| param.as_str() == "self");
+            if has_self {
+                func.params.remove(0);
+                FuncName::Method { table: base, key }
+            } else {
+                FuncName::Field { table: base, key }
             }
-            index => {
-                return Stmt::Assign(Box::new(Assign {
-                    targets: vec![Var::Index(Box::new(index))],
-                    values: vec![Expr::Function(func)],
-                }))
-            }
-        },
+        }
     };
-    Stmt::Function(Box::new(FunctionStmt { name, func: *func }))
+    Stmt::Function(Box::new(FunctionStmt { name, func }))
+}
+
+/// Split an assignment target into the variable and field name of a function
+/// statement's name, `name` or `name.key`. Other targets return `None`.
+fn function_target(target: &Var) -> Option<(Ident, Option<Ident>)> {
+    match target {
+        Var::Name(name) => Some((name.clone(), None)),
+        Var::Index(index) => match (&index.table, &index.key) {
+            (Expr::Access(table), Expr::Literal(Lit::Str(key))) => {
+                Some((table.clone(), Some(Ident::new(as_lua_name(key)?))))
+            }
+            _ => None,
+        },
+    }
 }
 
 /// Collect the names that generated local names must avoid in a chunk:
