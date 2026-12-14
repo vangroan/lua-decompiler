@@ -108,8 +108,14 @@ pub(super) enum Shape {
 /// Discover the cluster whose first conditional jump is `first`.
 ///
 /// `base` is the absolute operand-stack depth below the first atom's
-/// operands, which every atom returns to.
-pub(super) fn discover(cfg: &Cfg, first: Ip, base: u32) -> Result<Shape> {
+/// operands, which every atom returns to. A statement condition must satisfy
+/// `fits`, which is given its atoms, true exit and false exit.
+pub(super) fn discover(
+    cfg: &Cfg,
+    first: Ip,
+    base: u32,
+    fits: impl Fn(&[Atom], Ip, Ip) -> bool,
+) -> Result<Shape> {
     let atoms = atom_chain(cfg, first, base)
         .ok_or_else(|| Error::new_parser(format!("ip{first} is not a conditional jump")))?;
     for count in (1..=atoms.len()).rev() {
@@ -117,7 +123,7 @@ pub(super) fn discover(cfg: &Cfg, first: Ip, base: u32) -> Result<Shape> {
             return Ok(shape);
         }
     }
-    if let Some(shape) = condition_shape(cfg, &atoms, |_, _| true) {
+    if let Some(shape) = condition_shape(cfg, &atoms, fits) {
         return Ok(shape);
     }
     let targets: Vec<String> = atoms
@@ -132,7 +138,7 @@ pub(super) fn discover(cfg: &Cfg, first: Ip, base: u32) -> Result<Shape> {
 }
 
 /// Discover the longest statement condition whose first conditional jump is
-/// `first` and whose true and false exits satisfy `fits`.
+/// `first` and whose atoms, true exit and false exit satisfy `fits`.
 ///
 /// The start of a loop body may continue its condition: the jumps of
 /// `while a do if b then break end end` also read as one condition. A loop
@@ -141,21 +147,25 @@ pub(super) fn discover_condition(
     cfg: &Cfg,
     first: Ip,
     base: u32,
-    fits: impl Fn(Ip, Ip) -> bool,
+    fits: impl Fn(&[Atom], Ip, Ip) -> bool,
 ) -> Option<Shape> {
     condition_shape(cfg, &atom_chain(cfg, first, base)?, fits)
 }
 
-/// Find the longest prefix of `atoms` that is a statement condition whose
-/// true and false exits satisfy `fits`.
-fn condition_shape(cfg: &Cfg, atoms: &[Atom], fits: impl Fn(Ip, Ip) -> bool) -> Option<Shape> {
+/// Find the longest prefix of `atoms` that is a statement condition and whose
+/// atoms, true exit and false exit satisfy `fits`.
+fn condition_shape(
+    cfg: &Cfg,
+    atoms: &[Atom],
+    fits: impl Fn(&[Atom], Ip, Ip) -> bool,
+) -> Option<Shape> {
     (1..=atoms.len()).rev().find_map(|count| {
         let atoms = &atoms[..count];
         [statement_shape(atoms), threaded_statement_shape(cfg, atoms)]
             .into_iter()
             .flatten()
             .find(
-                |shape| matches!(shape, Shape::Statement { body, exit, .. } if fits(*body, *exit)),
+                |shape| matches!(shape, Shape::Statement { body, exit, .. } if fits(atoms, *body, *exit)),
             )
     })
 }

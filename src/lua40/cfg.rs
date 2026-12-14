@@ -113,6 +113,19 @@ pub(super) enum Branch {
 }
 
 impl Branch {
+    /// The instruction that the branch jumps to when taken.
+    fn target(self) -> Ip {
+        match self {
+            Branch::Cond { target, .. }
+            | Branch::Jump { target }
+            | Branch::ForPrep { target }
+            | Branch::ForLoop { target }
+            | Branch::LForPrep { target }
+            | Branch::LForLoop { target }
+            | Branch::PushNilJump { target } => target,
+        }
+    }
+
     /// The same branch with another target.
     fn with_target(self, target: Ip) -> Branch {
         match self {
@@ -253,6 +266,88 @@ impl<'a> Cfg<'a> {
         }
         (from.0..=end.0).rev().map(Ip).find(|&ip| {
             matches!(self.branch(ip), Some(Branch::Jump { .. })) && self.chain_reaches(ip, target)
+        })
+    }
+
+    /// Find the start of the `else` block of an `if` whose false exit was threaded through
+    /// the `break` that starts the block.
+    ///
+    /// The `then` block starts at `body`, the false exit is encoded as a jump
+    /// to `exit`, and the statement must end at or before `end`. `loop_exit`
+    /// is the exit of the innermost loop.
+    ///
+    /// ```text
+    /// if c then A else do break end B end
+    ///     c (false to exit); A; JMP else_end; start: JMP exit; B; else_end:
+    /// ```
+    ///
+    /// Nothing but the jump over the `else` block shows where it starts. The
+    /// conditional jump to `exit` could otherwise be that of a `while`
+    /// condition, or of an `if` that ends at a later `break`.
+    ///
+    /// When several conditional jumps go to `exit`, they are matched with the
+    /// `else` blocks from the innermost `if` outwards: the last jump first,
+    /// each taking the first block that fits and is still free. The
+    /// statements compile to the same bytecode with any valid match.
+    pub(super) fn threaded_else(
+        &self,
+        body: Ip,
+        end: Ip,
+        exit: Ip,
+        loop_exit: Option<Ip>,
+    ) -> Option<Ip> {
+        let mut elses: Vec<(Ip, Ip)> = (body.0.saturating_add(1)..end.0)
+            .map(Ip)
+            .filter_map(|start| {
+                let (Some(Branch::Jump { .. }), Some(Branch::Jump { target })) =
+                    (self.branch(start), self.branch(Ip(start.0 - 1)))
+                else {
+                    return None;
+                };
+                let starts_with_break = start != exit && self.chain_reaches(start, exit);
+                let skips_else = target != start
+                    && !loop_exit.is_some_and(|loop_exit| self.chain_reaches(loop_exit, target))
+                    // The `else` block must end inside the enclosing block.
+                    && self.threaded_end(start, end, target).is_some();
+                (starts_with_break && skips_else).then_some((start, target))
+            })
+            .collect();
+        let mut take_else = |body: Ip| {
+            let index = elses.iter().position(|&(start, target)| {
+                let skip = Ip(start.0 - 1);
+                body <= skip && self.is_then_block(body, skip, [target, exit], loop_exit)
+            })?;
+            Some(elses.remove(index).0)
+        };
+        for jump in (body.0..end.0).rev().map(Ip) {
+            if matches!(self.branch(jump), Some(Branch::Cond { target, .. }) if target == exit) {
+                take_else(jump.offset(1));
+            }
+        }
+        take_else(body)
+    }
+
+    /// Check whether `[body, skip)` can be the `then` block that ends with the
+    /// jump at `skip` over an `else` block: no jump may enter or leave it,
+    /// other than
+    ///
+    /// - jumps of the condition to `body`;
+    /// - jumps to one of `exits` and to `loop_exit`, which are those of a
+    ///   `break` and of statements at the end of the block.
+    fn is_then_block(&self, body: Ip, skip: Ip, exits: [Ip; 2], loop_exit: Option<Ip>) -> bool {
+        (body.0..=skip.0).map(Ip).all(|ip| {
+            let entered = self
+                .incoming(ip)
+                .iter()
+                .any(|&source| source > skip || (source < body && ip != body));
+            let leaves = ip < skip
+                && self.branch(ip).is_some_and(|branch| {
+                    let target = branch.target();
+                    !(body <= target && target <= skip
+                        || exits.contains(&target)
+                        || loop_exit.is_some_and(|exit| self.chain_reaches(exit, target)))
+                });
+            !entered && !leaves
         })
     }
 

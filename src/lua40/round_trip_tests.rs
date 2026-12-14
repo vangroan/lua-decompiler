@@ -66,7 +66,9 @@ const FIXTURES: [&str; 48] = [
     "while a do f() if b or c then break end g() end while a do if b or c then break end g() end",
     "repeat if a then break end b = 1 until c repeat if a then b = 1 else break end until c",
     "repeat f() if a then g() end break until b repeat if a then break end f() until (b or c) and d",
-    "while a do local t = 1 do f() break end local x, y g(x) end do return 1 end g()",
+    "while a do local t = 1 do f() break end local x, y g(x) end do return 1 end g() \
+     while z do if a then f() else do break end g() end h() end if a then f() else repeat do break end g() until b end while z do if a then if b then f() end h() else do break end g() end end \
+     while z do if a then if b then f() else do break end g() end h() else do break end g() end end",
     // Functions, parameters and varargs.
     "function f(a, b) return a + b end function g() end",
     "function t.f(x) return x end function t:m(y) return self.v + y end",
