@@ -49,7 +49,7 @@ pub struct Syntax {
 }
 
 /// Block of statements.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Block {
     // FIXME: Should this be statements?
     pub nodes: Vec<Node>,
@@ -62,7 +62,7 @@ pub enum Node {
     Expr(Expr),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Ident {
     text: String,
 }
@@ -161,17 +161,24 @@ pub enum Var {
 
 /// `if` conditional block statement.
 ///
-/// An `else` block that holds only another `if` statement is written as
-/// `elseif`.
+/// There is at least one clause. The first is the `if`, and the others are
+/// `elseif`s, which are kept in a list rather than nested so that a long chain
+/// is not a deep tree.
 ///
 /// ```lua
-/// if {cond} then {then} else {else_} end
+/// if {cond} then {then} elseif {cond} then {then} else {else_} end
 /// ```
 #[derive(Debug)]
 pub struct IfBlock {
+    pub clauses: Vec<IfClause>,
+    pub else_: Option<Block>,
+}
+
+/// One condition of an [`IfBlock`], with the block that runs when it holds.
+#[derive(Debug)]
+pub struct IfClause {
     pub cond: Expr,
     pub then: Block,
-    pub else_: Option<Block>,
 }
 
 /// `while` loop. `while 1 do ... end` loops have the literal `1` as their
@@ -252,7 +259,7 @@ pub enum Expr {
 /// ```lua
 /// function({params}, ...) {body} end
 /// ```
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Function {
     /// Names of the fixed parameters, in order.
     pub params: Vec<Ident>,
@@ -463,22 +470,79 @@ impl Expr {
     /// Comparisons are inverted. A `not` is doubled rather than removed,
     /// because `not not x` is `1` or `nil` while `x` can be any value: they
     /// differ in `y = not not x or z`.
-    pub fn negate(self) -> Expr {
-        match self {
-            Expr::Binary(mut binary) => match binary.op.negated_comparison() {
-                Some(op) => {
-                    binary.op = op;
-                    Expr::Binary(binary)
+    pub fn negate(mut self) -> Expr {
+        if let Expr::Binary(binary) = &mut self {
+            if let Some(op) = binary.op.negated_comparison() {
+                binary.op = op;
+                return self;
+            }
+        }
+        Expr::Unary(Box::new(UnaryExpr {
+            op: UnaryOp::Not,
+            rhs: self,
+        }))
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Dropping
+// ----------------------------------------------------------------------------
+
+/// Take the operands that are directly inside `expr` and append them to
+/// `pending`, leaving `nil` in their place.
+///
+/// Expressions without operands, and functions, are left alone. Functions
+/// nest only as deeply as the decoder allows.
+fn take_operands(expr: &mut Expr, pending: &mut Vec<Expr>) {
+    let mut take = |operand: &mut Expr| {
+        if !matches!(
+            operand,
+            Expr::Access(_) | Expr::Literal(_) | Expr::Upvalue(_)
+        ) {
+            pending.push(std::mem::replace(operand, Expr::Literal(Lit::Nil)));
+        }
+    };
+    match expr {
+        Expr::Unary(unary) => take(&mut unary.rhs),
+        Expr::Binary(binary) => {
+            take(&mut binary.lhs);
+            take(&mut binary.rhs);
+        }
+        Expr::Call(call) => {
+            take(&mut call.name);
+            call.args.iter_mut().for_each(take);
+        }
+        Expr::Index(index) => {
+            take(&mut index.table);
+            take(&mut index.key);
+        }
+        Expr::Table(table) => {
+            for field in &mut table.fields {
+                match field {
+                    Field::Positional(value) => take(value),
+                    Field::Named { key, value } => {
+                        take(key);
+                        take(value);
+                    }
                 }
-                None => Expr::Unary(Box::new(UnaryExpr {
-                    op: UnaryOp::Not,
-                    rhs: Expr::Binary(binary),
-                })),
-            },
-            expr => Expr::Unary(Box::new(UnaryExpr {
-                op: UnaryOp::Not,
-                rhs: expr,
-            })),
+            }
+        }
+        Expr::Access(_) | Expr::Literal(_) | Expr::Upvalue(_) | Expr::Function(_) => {}
+    }
+}
+
+/// Drops the operands in a loop.
+///
+/// A chain such as `a + b + c` is as deep as it is long. The drop that the
+/// compiler generates calls itself for each operand, so a long enough chain
+/// would overflow the call stack. Here, each expression has lost its operands
+/// by the time it is dropped.
+impl Drop for Expr {
+    fn drop(&mut self) {
+        let mut pending = Vec::new();
+        take_operands(self, &mut pending);
+        while let Some(mut expr) = pending.pop() {
+            take_operands(&mut expr, &mut pending);
         }
     }
 }

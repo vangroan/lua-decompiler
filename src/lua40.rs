@@ -38,6 +38,8 @@ mod control_flow_tests;
 mod decoder;
 #[cfg(test)]
 mod function_tests;
+#[cfg(test)]
+mod nesting_tests;
 mod parser;
 #[cfg(test)]
 mod round_trip_tests;

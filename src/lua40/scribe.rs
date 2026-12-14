@@ -29,6 +29,183 @@ fn is_negative_number(expr: &Expr) -> bool {
     }
 }
 
+/// Part of an expression that has not been written yet.
+///
+/// An expression can be as deep as it is long: `a + b + c` nests once for each
+/// operator. [`Scribe::fmt_pieces`] therefore keeps the rest of an expression
+/// in a list of pieces instead of calling itself for each operand.
+enum Piece<'a> {
+    Expr(&'a Expr),
+    Text(&'a str),
+    /// Start a line at the current indentation level.
+    NewLine,
+    Indent,
+    Dedent,
+}
+
+/// Append the operand of an index or call to `pieces`.
+///
+/// Lua 4.0 only allows calls and indexing after a name, an upvalue, or
+/// another call or index (`var_or_func` in the reference `lparser.c`).
+/// Unlike Lua 5, a parenthesized expression cannot be indexed, so other
+/// expressions have no valid source form here.
+fn push_prefix<'a>(pieces: &mut Vec<Piece<'a>>, expr: &'a Expr) -> Result<()> {
+    match expr {
+        Expr::Access(_) | Expr::Upvalue(_) | Expr::Call(_) | Expr::Index(_) => {
+            pieces.push(Piece::Expr(expr));
+            Ok(())
+        }
+        Expr::Literal(_)
+        | Expr::Unary(_)
+        | Expr::Binary(_)
+        | Expr::Table(_)
+        | Expr::Function(_) => {
+            Error::new_parser("Lua 4.0 can only call or index a name, a field, or a call result")
+                .into()
+        }
+    }
+}
+
+/// Append an operand that binds to the operator next to it more tightly than
+/// a unary minus does.
+///
+/// A negative number needs parentheses there. The base of a power does,
+/// because `-2 ^ 2` is `-(2 ^ 2)` in Lua, and so does the operand of a
+/// minus, because `--2` starts a comment. Other operators keep the minus
+/// with the number, and all other compound operands already have
+/// parentheses.
+fn push_tight_operand<'a>(pieces: &mut Vec<Piece<'a>>, operand: &'a Expr) {
+    if is_negative_number(operand) {
+        pieces.extend([Piece::Text("("), Piece::Expr(operand), Piece::Text(")")]);
+    } else {
+        pieces.push(Piece::Expr(operand));
+    }
+}
+
+/// Append `[key]`, the form of a key that is not a name.
+fn push_bracketed_key<'a>(pieces: &mut Vec<Piece<'a>>, key: &'a Expr) {
+    pieces.extend([Piece::Text("["), Piece::Expr(key), Piece::Text("]")]);
+}
+
+/// Append `table.key` or `table[key]`.
+fn push_index<'a>(pieces: &mut Vec<Piece<'a>>, index: &'a Index) -> Result<()> {
+    push_prefix(pieces, &index.table)?;
+    match key_as_name(&index.key) {
+        Some(name) => pieces.extend([Piece::Text("."), Piece::Text(name)]),
+        None => push_bracketed_key(pieces, &index.key),
+    }
+    Ok(())
+}
+
+/// Append `name(args)` or `name:method(args)`.
+fn push_call<'a>(pieces: &mut Vec<Piece<'a>>, call: &'a Call) -> Result<()> {
+    push_prefix(pieces, &call.name)?;
+    if let Some(method) = &call.method {
+        if !is_lua_name(method.as_str()) {
+            return Error::new_parser(format!(
+                "method name {:?} is not a valid Lua name",
+                method.as_str()
+            ))
+            .into();
+        }
+        pieces.extend([Piece::Text(":"), Piece::Text(method.as_str())]);
+    }
+    pieces.push(Piece::Text("("));
+    for (index, arg) in call.args.iter().enumerate() {
+        if index != 0 {
+            pieces.push(Piece::Text(", "));
+        }
+        pieces.push(Piece::Expr(arg));
+    }
+    pieces.push(Piece::Text(")"));
+    Ok(())
+}
+
+/// Append a table constructor.
+///
+/// Fields are separated by `,`; the switch between the positional and
+/// the named part is written as `;`, as Lua 4.0 requires. A constructor
+/// with a function value writes each field on its own line, so that the
+/// functions' bodies are indented under their fields; others are written
+/// on one line.
+fn push_table<'a>(pieces: &mut Vec<Piece<'a>>, table: &'a TableCons) {
+    let multiline = table.fields.iter().any(|field| {
+        let value = match field {
+            Field::Positional(value) | Field::Named { value, .. } => value,
+        };
+        matches!(value, Expr::Function(_))
+    });
+    pieces.push(Piece::Text("{"));
+    if multiline {
+        pieces.extend([Piece::Indent, Piece::NewLine]);
+    }
+    let mut previous: Option<&Field> = None;
+    for field in &table.fields {
+        if let Some(previous) = previous {
+            let same_part = previous.is_positional() == field.is_positional();
+            pieces.push(Piece::Text(if same_part { "," } else { ";" }));
+            pieces.push(if multiline {
+                Piece::NewLine
+            } else {
+                Piece::Text(" ")
+            });
+        }
+        match field {
+            Field::Positional(value) => pieces.push(Piece::Expr(value)),
+            Field::Named { key, value } => {
+                match key_as_name(key) {
+                    Some(name) => pieces.push(Piece::Text(name)),
+                    None => push_bracketed_key(pieces, key),
+                }
+                pieces.extend([Piece::Text(" = "), Piece::Expr(value)]);
+            }
+        }
+        previous = Some(field);
+    }
+    if multiline {
+        pieces.extend([Piece::Dedent, Piece::NewLine]);
+    }
+    pieces.push(Piece::Text("}"));
+}
+
+/// Append a unary expression in parentheses.
+fn push_unary<'a>(pieces: &mut Vec<Piece<'a>>, unary_expr: &'a UnaryExpr) {
+    pieces.push(Piece::Text("("));
+    match unary_expr.op {
+        UnaryOp::Minus => {
+            pieces.push(Piece::Text("-"));
+            push_tight_operand(pieces, &unary_expr.rhs);
+        }
+        UnaryOp::Not => pieces.extend([Piece::Text("not "), Piece::Expr(&unary_expr.rhs)]),
+    }
+    pieces.push(Piece::Text(")"));
+}
+
+/// Append a binary expression without its enclosing parentheses.
+fn push_binary_operands<'a>(pieces: &mut Vec<Piece<'a>>, bin_expr: &'a BinExpr) {
+    match bin_expr.op {
+        BinOp::Pow => push_tight_operand(pieces, &bin_expr.lhs),
+        _ => pieces.push(Piece::Expr(&bin_expr.lhs)),
+    }
+    let op = match bin_expr.op {
+        BinOp::Add => " + ",
+        BinOp::Sub => " - ",
+        BinOp::Mult => " * ",
+        BinOp::Div => " / ",
+        BinOp::Pow => " ^ ",
+        BinOp::Concat => " .. ",
+        BinOp::Ne => " ~= ",
+        BinOp::Eq => " == ",
+        BinOp::Lt => " < ",
+        BinOp::Le => " <= ",
+        BinOp::Gt => " > ",
+        BinOp::Ge => " >= ",
+        BinOp::And => " and ",
+        BinOp::Or => " or ",
+    };
+    pieces.extend([Piece::Text(op), Piece::Expr(&bin_expr.rhs)]);
+}
+
 pub struct Scribe {
     level: u32,
 }
@@ -198,131 +375,70 @@ impl Scribe {
     }
 
     fn fmt_expr(&mut self, f: &mut impl FmtWrite, expr: &Expr) -> Result<()> {
-        match expr {
-            Expr::Access(ident) => self.fmt_access(f, ident),
-            Expr::Literal(lit) => self.fmt_lit(f, lit),
-            Expr::Unary(unary_expr) => self.fmt_unary_expr(f, unary_expr),
-            Expr::Binary(bin_expr) => self.fmt_binary_expr(f, bin_expr),
-            Expr::Call(call) => self.fmt_call(f, call),
-            Expr::Index(index) => self.fmt_index(f, index),
-            Expr::Table(table) => self.fmt_table(f, table),
-            Expr::Function(function) => self.fmt_function_expr(f, function),
-            Expr::Upvalue(name) => {
-                write!(f, "%{name}")?;
-                Ok(())
-            }
-        }
+        self.fmt_pieces(f, vec![Piece::Expr(expr)])
     }
 
-    /// Format the expression that a call or index operation applies to.
-    ///
-    /// Lua 4.0 only allows calls and indexing after a name, an upvalue, or
-    /// another call or index (`var_or_func` in the reference `lparser.c`).
-    /// Unlike Lua 5, a parenthesized expression cannot be indexed, so other
-    /// expressions have no valid source form here.
-    fn fmt_prefix_expr(&mut self, f: &mut impl FmtWrite, expr: &Expr) -> Result<()> {
-        match expr {
-            Expr::Access(_) | Expr::Upvalue(_) | Expr::Call(_) | Expr::Index(_) => {
-                self.fmt_expr(f, expr)
+    /// Format pieces, given in source order.
+    fn fmt_pieces(&mut self, f: &mut impl FmtWrite, mut pieces: Vec<Piece>) -> Result<()> {
+        let level = self.level;
+        pieces.reverse();
+        let result = self.fmt_pending_pieces(f, pieces);
+        self.level = level;
+        result
+    }
+
+    /// Format pieces from the last to the first, replacing each compound
+    /// expression by its own pieces.
+    fn fmt_pending_pieces(&mut self, f: &mut impl FmtWrite, mut pending: Vec<Piece>) -> Result<()> {
+        while let Some(piece) = pending.pop() {
+            let expr = match piece {
+                Piece::Expr(expr) => expr,
+                Piece::Text(text) => {
+                    write!(f, "{text}")?;
+                    continue;
+                }
+                Piece::NewLine => {
+                    writeln!(f)?;
+                    self.fmt_indent(f)?;
+                    continue;
+                }
+                Piece::Indent => {
+                    self.level += 1;
+                    continue;
+                }
+                Piece::Dedent => {
+                    self.level -= 1;
+                    continue;
+                }
+            };
+            let rest = pending.len();
+            match expr {
+                Expr::Access(ident) => self.fmt_access(f, ident)?,
+                Expr::Literal(lit) => self.fmt_lit(f, lit)?,
+                Expr::Upvalue(name) => write!(f, "%{name}")?,
+                // The parser limits how deeply functions nest.
+                Expr::Function(function) => self.fmt_function_expr(f, function)?,
+                Expr::Unary(unary_expr) => push_unary(&mut pending, unary_expr),
+                Expr::Binary(bin_expr) => {
+                    pending.push(Piece::Text("("));
+                    push_binary_operands(&mut pending, bin_expr);
+                    pending.push(Piece::Text(")"));
+                }
+                Expr::Call(call) => push_call(&mut pending, call)?,
+                Expr::Index(index) => push_index(&mut pending, index)?,
+                Expr::Table(table) => push_table(&mut pending, table),
             }
-            Expr::Literal(_)
-            | Expr::Unary(_)
-            | Expr::Binary(_)
-            | Expr::Table(_)
-            | Expr::Function(_) => Error::new_parser(
-                "Lua 4.0 can only call or index a name, a field, or a call result",
-            )
-            .into(),
+            // The pieces were added in source order; the next one to write
+            // must be last.
+            pending[rest..].reverse();
         }
+        Ok(())
     }
 
     fn fmt_index(&mut self, f: &mut impl FmtWrite, index: &Index) -> Result<()> {
-        self.fmt_prefix_expr(f, &index.table)?;
-        match key_as_name(&index.key) {
-            Some(name) => write!(f, ".{name}")?,
-            None => {
-                write!(f, "[")?;
-                self.fmt_expr(f, &index.key)?;
-                write!(f, "]")?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Format a table constructor.
-    ///
-    /// Fields are separated by `,`; the switch between the positional and
-    /// the named part is written as `;`, as Lua 4.0 requires. A constructor
-    /// with a function value writes each field on its own line, so that the
-    /// functions' bodies are indented under their fields; others are written
-    /// on one line.
-    fn fmt_table(&mut self, f: &mut impl FmtWrite, table: &TableCons) -> Result<()> {
-        let multiline = table.fields.iter().any(|field| {
-            let value = match field {
-                Field::Positional(value) | Field::Named { value, .. } => value,
-            };
-            matches!(value, Expr::Function(_))
-        });
-        if !multiline {
-            write!(f, "{{")?;
-            self.fmt_table_fields(f, table, false)?;
-            write!(f, "}}")?;
-            return Ok(());
-        }
-        writeln!(f, "{{")?;
-        self.with_indent(|scribe| {
-            scribe.fmt_indent(f)?;
-            scribe.fmt_table_fields(f, table, true)?;
-            writeln!(f)?;
-            Ok(())
-        })?;
-        self.fmt_indent(f)?;
-        write!(f, "}}")?;
-        Ok(())
-    }
-
-    /// Format the fields of a table constructor, separated by a space or,
-    /// when `multiline`, by a line break and an indent.
-    fn fmt_table_fields(
-        &mut self,
-        f: &mut impl FmtWrite,
-        table: &TableCons,
-        multiline: bool,
-    ) -> Result<()> {
-        let mut previous: Option<&Field> = None;
-        for field in &table.fields {
-            if let Some(previous) = previous {
-                let separator = if previous.is_positional() == field.is_positional() {
-                    ','
-                } else {
-                    ';'
-                };
-                write!(f, "{separator}")?;
-                if multiline {
-                    writeln!(f)?;
-                    self.fmt_indent(f)?;
-                } else {
-                    write!(f, " ")?;
-                }
-            }
-            match field {
-                Field::Positional(value) => self.fmt_expr(f, value)?,
-                Field::Named { key, value } => {
-                    match key_as_name(key) {
-                        Some(name) => write!(f, "{name}")?,
-                        None => {
-                            write!(f, "[")?;
-                            self.fmt_expr(f, key)?;
-                            write!(f, "]")?;
-                        }
-                    }
-                    write!(f, " = ")?;
-                    self.fmt_expr(f, value)?;
-                }
-            }
-            previous = Some(field);
-        }
-        Ok(())
+        let mut pieces = Vec::new();
+        push_index(&mut pieces, index)?;
+        self.fmt_pieces(f, pieces)
     }
 
     fn fmt_access(&mut self, f: &mut impl FmtWrite, ident: &Ident) -> Result<()> {
@@ -394,81 +510,17 @@ impl Scribe {
         Ok(())
     }
 
-    /// Format an operand that binds to the operator next to it more tightly
-    /// than a unary minus does.
-    ///
-    /// A negative number needs parentheses there. The base of a power does,
-    /// because `-2 ^ 2` is `-(2 ^ 2)` in Lua, and so does the operand of a
-    /// minus, because `--2` starts a comment. Other operators keep the minus
-    /// with the number, and all other compound operands already have
-    /// parentheses.
-    fn fmt_tight_operand(&mut self, f: &mut impl FmtWrite, operand: &Expr) -> Result<()> {
-        if !is_negative_number(operand) {
-            return self.fmt_expr(f, operand);
-        }
-        write!(f, "(")?;
-        self.fmt_expr(f, operand)?;
-        write!(f, ")")?;
-        Ok(())
-    }
-
-    fn fmt_unary_expr(&mut self, f: &mut impl FmtWrite, unary_expr: &UnaryExpr) -> Result<()> {
-        write!(f, "(")?;
-        match unary_expr.op {
-            UnaryOp::Minus => {
-                write!(f, "-")?;
-                self.fmt_tight_operand(f, &unary_expr.rhs)?;
-            }
-            UnaryOp::Not => {
-                write!(f, "not ")?;
-                self.fmt_expr(f, &unary_expr.rhs)?;
-            }
-        }
-        write!(f, ")")?;
-        Ok(())
-    }
-
-    fn fmt_binary_expr(&mut self, f: &mut impl FmtWrite, bin_expr: &BinExpr) -> Result<()> {
-        write!(f, "(")?;
-        self.fmt_binary_operands(f, bin_expr)?;
-        write!(f, ")")?;
-        Ok(())
-    }
-
-    /// Format a binary expression without its enclosing parentheses.
-    fn fmt_binary_operands(&mut self, f: &mut impl FmtWrite, bin_expr: &BinExpr) -> Result<()> {
-        match bin_expr.op {
-            BinOp::Pow => self.fmt_tight_operand(f, &bin_expr.lhs)?,
-            _ => self.fmt_expr(f, &bin_expr.lhs)?,
-        }
-        let op = match bin_expr.op {
-            BinOp::Add => "+",
-            BinOp::Sub => "-",
-            BinOp::Mult => "*",
-            BinOp::Div => "/",
-            BinOp::Pow => "^",
-            BinOp::Concat => "..",
-            BinOp::Ne => "~=",
-            BinOp::Eq => "==",
-            BinOp::Lt => "<",
-            BinOp::Le => "<=",
-            BinOp::Gt => ">",
-            BinOp::Ge => ">=",
-            BinOp::And => "and",
-            BinOp::Or => "or",
-        };
-        write!(f, " {op} ")?;
-        self.fmt_expr(f, &bin_expr.rhs)?;
-        Ok(())
-    }
-
     /// Format the condition of a control statement.
     ///
     /// The condition is delimited by keywords, so its outermost binary
     /// expression needs no parentheses.
     fn fmt_condition(&mut self, f: &mut impl FmtWrite, expr: &Expr) -> Result<()> {
         match expr {
-            Expr::Binary(bin_expr) => self.fmt_binary_operands(f, bin_expr),
+            Expr::Binary(bin_expr) => {
+                let mut pieces = Vec::new();
+                push_binary_operands(&mut pieces, bin_expr);
+                self.fmt_pieces(f, pieces)
+            }
             expr => self.fmt_expr(f, expr),
         }
     }
@@ -484,21 +536,9 @@ impl Scribe {
     }
 
     fn fmt_call(&mut self, f: &mut impl FmtWrite, call: &Call) -> Result<()> {
-        self.fmt_prefix_expr(f, &call.name)?;
-        if let Some(method) = &call.method {
-            if !is_lua_name(method.as_str()) {
-                return Error::new_parser(format!(
-                    "method name {:?} is not a valid Lua name",
-                    method.as_str()
-                ))
-                .into();
-            }
-            write!(f, ":{method}")?;
-        }
-        write!(f, "(")?;
-        self.fmt_expr_list(f, &call.args)?;
-        write!(f, ")")?;
-        Ok(())
+        let mut pieces = Vec::new();
+        push_call(&mut pieces, call)?;
+        self.fmt_pieces(f, pieces)
     }
 
     fn fmt_assign(&mut self, f: &mut impl FmtWrite, assign: &Assign) -> Result<()> {
@@ -527,27 +567,25 @@ impl Scribe {
         self.fmt_end(f)
     }
 
-    /// Format an `if` statement, writing an `else` block that holds only
-    /// another `if` as an `elseif` clause.
     fn fmt_if_block(&mut self, f: &mut impl FmtWrite, if_block: &IfBlock) -> Result<()> {
-        write!(f, "if ")?;
-        let mut clause = if_block;
-        loop {
+        if if_block.clauses.is_empty() {
+            return Error::new_parser("if statement needs a condition").into();
+        }
+        for (index, clause) in if_block.clauses.iter().enumerate() {
+            if index == 0 {
+                write!(f, "if ")?;
+            } else {
+                self.fmt_indent(f)?;
+                write!(f, "elseif ")?;
+            }
             self.fmt_condition(f, &clause.cond)?;
             writeln!(f, " then")?;
             self.with_indent(|scribe| scribe.fmt_block(f, &clause.then))?;
-            let Some(else_) = &clause.else_ else {
-                break;
-            };
+        }
+        if let Some(else_) = &if_block.else_ {
             self.fmt_indent(f)?;
-            if let [Node::Stmt(Stmt::If(elseif))] = else_.nodes.as_slice() {
-                write!(f, "elseif ")?;
-                clause = elseif;
-                continue;
-            }
             writeln!(f, "else")?;
             self.with_indent(|scribe| scribe.fmt_block(f, else_))?;
-            break;
         }
         self.fmt_end(f)
     }

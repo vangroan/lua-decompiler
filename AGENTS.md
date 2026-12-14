@@ -40,6 +40,8 @@ control-flow offsets are part of the implementation contract.
   their results (`MULT_RET`), tail calls, and return lists.
 - `src/lua40/function_tests.rs` - end-to-end fixtures for nested functions,
   upvalues, parameters, varargs, and local names.
+- `src/lua40/nesting_tests.rs` - end-to-end tests for long chains and deeply
+  nested code.
 - `src/lua40/round_trip_tests.rs` - ignored tests that recompile decompiled
   source with `luac40` and compare bytecode.
 - `src/bin/luad.rs` - `luad` command-line entry point.

@@ -1,9 +1,18 @@
 use std::fs;
 use std::process::ExitCode;
+use std::thread;
 
 use clap::Parser;
 
 use lua_decompiler::lua40;
+
+/// Call stack size of the thread that does the work, in bytes.
+///
+/// The decompiler calls itself for each level of nested code, up to a fixed
+/// limit. The main thread's 1 MB on Windows is too small for that limit in a
+/// debug build, so the work runs on a thread of the size that is usual for the
+/// main thread on Linux.
+const STACK_SIZE: usize = 8 * 1024 * 1024;
 
 #[derive(Parser, Debug)]
 struct Cli {
@@ -17,10 +26,21 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
+    let worker = thread::Builder::new()
+        .stack_size(STACK_SIZE)
+        .spawn(|| match run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        });
+    match worker.map(thread::JoinHandle::join) {
+        Ok(Ok(code)) => code,
+        // The panic message has already been printed.
+        Ok(Err(_)) => ExitCode::FAILURE,
         Err(error) => {
-            eprintln!("{error}");
+            eprintln!("failed to start a thread: {error}");
             ExitCode::FAILURE
         }
     }

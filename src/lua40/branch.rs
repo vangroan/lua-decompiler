@@ -59,16 +59,50 @@ impl Atom {
 }
 
 /// Boolean structure of a cluster, with atoms referenced by index.
+///
+/// The tree is stored in postfix order: the operands of an operator come
+/// before it, so `a and not b` is `a, b, not, and`. A long condition can be as
+/// deep as it has atoms, and a list is built, copied and read without
+/// recursion.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum BoolTree {
+pub(super) struct BoolTree(Vec<BoolNode>);
+
+/// One entry of a [`BoolTree`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BoolNode {
     /// Atom by index, in its natural sense: the comparison for comparison
     /// jumps and the tested value otherwise.
     Atom(usize),
     /// The trailing value of a value cluster.
     Tail,
-    Not(Box<BoolTree>),
-    And(Box<BoolTree>, Box<BoolTree>),
-    Or(Box<BoolTree>, Box<BoolTree>),
+    /// Negation of the operand before it.
+    Not,
+    /// Conjunction of the two operands before it.
+    And,
+    /// Disjunction of the two operands before it.
+    Or,
+}
+
+impl BoolTree {
+    /// The nodes in postfix order.
+    pub(super) fn postfix(&self) -> &[BoolNode] {
+        &self.0
+    }
+
+    /// Negate the tree, cancelling a double negation.
+    fn negate(&mut self) {
+        if self.0.last() == Some(&BoolNode::Not) {
+            self.0.pop();
+        } else {
+            self.0.push(BoolNode::Not);
+        }
+    }
+
+    /// Combine the tree with a right operand.
+    fn combine(&mut self, operator: BoolNode, rhs: BoolTree) {
+        self.0.extend(rhs.0);
+        self.0.push(operator);
+    }
 }
 
 /// How a value cluster produces its value after the last atom.
@@ -227,17 +261,80 @@ fn atom_at(cfg: &Cfg, jump: Ip) -> Option<Atom> {
 /// ```text
 /// b; JMPF d; c; JMPONT end; d: d; end:
 /// ```
+///
+/// Each jump of a chain such as `a and b and c` may start a cluster of its
+/// own, so finding the end for `a` needs the end for `b`, and so on. The ends
+/// are found from the last jump to the first, and each is memoized. Finding
+/// one then only looks up the ends after it, and a long chain does not become
+/// deep recursion.
 fn value_end(cfg: &Cfg, first: Ip, base: u32) -> Option<Ip> {
-    cfg.value_end_memo(first, base, || {
-        let atoms = atom_chain(cfg, first, base)?;
-        (1..=atoms.len())
-            .rev()
-            .find_map(|count| match value_shape(cfg, &atoms[..count], base)? {
-                Shape::Value { end, .. } => Some(end),
-                Shape::Statement { .. } => None,
-            })
-            .filter(|&end| !is_entered_from_outside(cfg, first, end))
-    })
+    if let Some(end) = cfg.memoized_value_end(first, base) {
+        return end;
+    }
+    let mut end = None;
+    for (jump, below) in expression_jumps(cfg, first, base).into_iter().rev() {
+        end = cfg.memoized_value_end(jump, below).unwrap_or_else(|| {
+            let end = compute_value_end(cfg, jump, below);
+            cfg.memoize_value_end(jump, below, end);
+            end
+        });
+    }
+    // `expression_jumps` lists `first` itself first, so `end` is its end.
+    end
+}
+
+/// Find the end of a nested value cluster without looking it up.
+fn compute_value_end(cfg: &Cfg, first: Ip, base: u32) -> Option<Ip> {
+    let atoms = atom_chain(cfg, first, base)?;
+    (1..=atoms.len())
+        .rev()
+        .find_map(|count| match value_shape(cfg, &atoms[..count], base)? {
+            Shape::Value { end, .. } => Some(end),
+            Shape::Statement { .. } => None,
+        })
+        .filter(|&end| !is_entered_from_outside(cfg, first, end))
+}
+
+/// List the conditional jumps that [`value_end`] may be asked about while it
+/// finds the cluster of the jump at `first` above depth `base`: that jump,
+/// then the later ones in the same run of expression code. Each comes with
+/// the operand-stack depth below its operands.
+///
+/// The run is read in instruction order, ignoring where jumps go. That gives
+/// the depths that [`scan`] finds, because every atom leaves the stack as it
+/// was, and the code that ends a cluster leaves one value.
+fn expression_jumps(cfg: &Cfg, first: Ip, base: u32) -> Vec<(Ip, u32)> {
+    let mut jumps = vec![(first, base)];
+    let mut ip = first.offset(1);
+    let mut depth = base;
+    while ip < cfg.end() {
+        let next = match cfg.branch(ip) {
+            Some(Branch::Cond { test, .. }) => depth.checked_sub(test.operands()).map(|below| {
+                jumps.push((ip, below));
+                (ip.offset(1), below)
+            }),
+            // `OP_PUSHNILJMP; OP_PUSHINT 1` pushes one of two values.
+            _ if is_boolean_pair(cfg, ip) => {
+                depth.checked_add(1).map(|depth| (ip.offset(2), depth))
+            }
+            // `OP_JMP; OP_POP 1` before such a pair, which then pushes the
+            // value that the dead `OP_POP` removes.
+            Some(Branch::Jump { .. }) if is_boolean_pair(cfg, ip.offset(2)) => {
+                Some((ip.offset(4), depth))
+            }
+            Some(_) => None,
+            None => cfg
+                .op(ip)
+                .and_then(|op| expression_effect(op, depth))
+                .and_then(|(pops, pushes)| depth.checked_sub(pops)?.checked_add(pushes))
+                .map(|depth| (ip.offset(1), depth)),
+        };
+        let Some(next) = next else {
+            break;
+        };
+        (ip, depth) = next;
+    }
+    jumps
 }
 
 /// Check whether a jump outside `[first, end)` lands strictly between
@@ -283,7 +380,7 @@ fn atom_node(index: usize, atom: &Atom, entry: Option<Ip>, target: Label, next: 
         (next, target)
     };
     Node {
-        tree: BoolTree::Atom(index),
+        tree: BoolTree(vec![BoolNode::Atom(index)]),
         entry,
         on_true,
         on_false,
@@ -310,10 +407,18 @@ fn statement_shape(atoms: &[Atom]) -> Option<Shape> {
             )
         })
         .collect();
-    let node = reduce(nodes)?;
-    let (tree, exit) = match (node.on_true, node.on_false) {
-        (Label::At(on_true), Label::At(exit)) if on_true == body => (node.tree, exit),
-        (Label::At(exit), Label::At(on_false)) if on_false == body => (negate(node.tree), exit),
+    let Node {
+        mut tree,
+        on_true,
+        on_false,
+        ..
+    } = reduce(nodes)?;
+    let exit = match (on_true, on_false) {
+        (Label::At(on_true), Label::At(exit)) if on_true == body => exit,
+        (Label::At(exit), Label::At(on_false)) if on_false == body => {
+            tree.negate();
+            exit
+        }
         _ => return None,
     };
     Some(Shape::Statement {
@@ -421,19 +526,24 @@ fn value_shape(cfg: &Cfg, atoms: &[Atom], base: u32) -> Option<Shape> {
     }
     if !matches!(tail, ValueTail::Boolean { .. }) {
         nodes.push(Node {
-            tree: BoolTree::Tail,
+            tree: BoolTree(vec![BoolNode::Tail]),
             entry: Some(next),
             on_true: Label::True,
             on_false: Label::False,
         });
     }
 
-    let node = reduce(nodes)?;
-    let tree = match (node.on_true, node.on_false) {
-        (Label::True, Label::False) => node.tree,
-        (Label::False, Label::True) => negate(node.tree),
+    let Node {
+        mut tree,
+        on_true,
+        on_false,
+        ..
+    } = reduce(nodes)?;
+    match (on_true, on_false) {
+        (Label::True, Label::False) => {}
+        (Label::False, Label::True) => tree.negate(),
         _ => return None,
-    };
+    }
     Some(Shape::Value {
         atoms: shaped,
         tree,
@@ -463,7 +573,8 @@ fn is_boolean_pair(cfg: &Cfg, at: Ip) -> bool {
 /// reduce to one node, which means the jumps are not a structured condition.
 fn reduce(mut nodes: Vec<Node>) -> Option<Node> {
     while nodes.len() > 1 {
-        let mergeable = (0..nodes.len() - 1).find_map(|index| {
+        // Position, operator, and whether `a` is negated.
+        let (index, operator, negated) = (0..nodes.len() - 1).find_map(|index| {
             let entry = Label::At(nodes[index + 1].entry?);
             let referenced_elsewhere = nodes.iter().enumerate().any(|(other, node)| {
                 other != index && (node.on_true == entry || node.on_false == entry)
@@ -472,41 +583,28 @@ fn reduce(mut nodes: Vec<Node>) -> Option<Node> {
                 return None;
             }
             let (a, b) = (&nodes[index], &nodes[index + 1]);
-            let (lhs, and) = if a.on_true == entry && a.on_false == b.on_false {
-                (a.tree.clone(), true)
+            if a.on_true == entry && a.on_false == b.on_false {
+                Some((index, BoolNode::And, false))
             } else if a.on_false == entry && a.on_true == b.on_true {
-                (a.tree.clone(), false)
+                Some((index, BoolNode::Or, false))
             } else if a.on_true == entry && a.on_false == b.on_true {
-                (negate(a.tree.clone()), false)
+                Some((index, BoolNode::Or, true))
             } else if a.on_false == entry && a.on_true == b.on_false {
-                (negate(a.tree.clone()), true)
+                Some((index, BoolNode::And, true))
             } else {
-                return None;
-            };
-            let rhs = Box::new(b.tree.clone());
-            let tree = if and {
-                BoolTree::And(Box::new(lhs), rhs)
-            } else {
-                BoolTree::Or(Box::new(lhs), rhs)
-            };
-            Some((index, tree))
+                None
+            }
         })?;
-        let (index, tree) = mergeable;
         let b = nodes.remove(index + 1);
         let a = &mut nodes[index];
-        a.tree = tree;
+        if negated {
+            a.tree.negate();
+        }
+        a.tree.combine(operator, b.tree);
         a.on_true = b.on_true;
         a.on_false = b.on_false;
     }
     nodes.pop()
-}
-
-/// Negate a tree, cancelling a double negation.
-pub(super) fn negate(tree: BoolTree) -> BoolTree {
-    match tree {
-        BoolTree::Not(inner) => *inner,
-        tree => BoolTree::Not(Box::new(tree)),
-    }
 }
 
 /// What ends a [`scan`].
