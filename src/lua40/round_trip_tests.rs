@@ -35,7 +35,7 @@ const MISMATCHES_SHOWN: usize = 10;
 /// Lua sources whose compiled main chunks must survive a round trip.
 ///
 /// They cover each construct the decompiler reconstructs.
-const FIXTURES: [&str; 53] = [
+const FIXTURES: [&str; 57] = [
     // Statements and expressions.
     "x = 1 y = -2.5 z = \"text\\n\" w = nil",
     "x = (a + 1) * b / c ^ 2 - -d",
@@ -74,6 +74,14 @@ const FIXTURES: [&str; 53] = [
     "while a do local t = 1 do f() break end local x, y g(x) end do return 1 end g() \
      while z do if a then f() else do break end g() end h() end if a then f() else repeat do break end g() until b end while z do if a then if b then f() end h() else do break end g() end end \
      while z do if a then if b then f() else do break end g() end h() else do break end g() end end",
+    "while z do if a then if b then break end else break end end \
+     repeat if a then if b then break end f() else do break end g() end until c",
+    "repeat if a then f() end do break end if b then break end until c \
+     while 1 do do break end if a then f() end break end",
+    "repeat if a then f() if b then f() end do break end else do break end end until c \
+     repeat if a then f() if b or d then break end else do break end if e then f() break end end until c",
+    "repeat if a then repeat do break end do break end until b end until c \
+     if a then f() end repeat repeat break until b until c",
     // Functions, parameters and varargs.
     "function f(a, b) return a + b end function g() end",
     "function t.f(x) return x end function t:m(y) return self.v + y end",

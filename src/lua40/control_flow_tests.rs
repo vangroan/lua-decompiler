@@ -737,6 +737,247 @@ fn finds_else_blocks_that_start_with_a_break() {
 }
 
 #[test]
+fn separates_breaks_at_the_start_of_then_and_else_blocks() {
+    // repeat if a then if b then break end f() else break end until c
+    //
+    // Both `break`s jump to ip11, and so does the false exit of `a`, which is
+    // threaded through the `break` at ip8. That exit must not be taken for a
+    // jump to the `break` at ip4, as in `if not a or b then break end`.
+    let source = decompile_frame(
+        1,
+        &[b"a", b"b", b"f", b"c"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 9),
+            u(Opcode::GetGlobal, 1),
+            s(Opcode::JumpFalse, 1),
+            s(Opcode::Jump, 6),
+            u(Opcode::GetGlobal, 2),
+            ab(Opcode::Call, 0, 0),
+            s(Opcode::Jump, 1),
+            s(Opcode::Jump, 2),
+            u(Opcode::GetGlobal, 3),
+            s(Opcode::JumpFalse, -11),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "repeat\n",
+            "    if a then\n",
+            "        if b then\n",
+            "            break\n",
+            "        end\n",
+            "        f()\n",
+            "    else\n",
+            "        break\n",
+            "    end\n",
+            "until c\n",
+        )
+    );
+}
+
+#[test]
+fn ends_ifs_at_a_break_that_no_jump_crosses() {
+    // repeat if a then f() end do break end if b then break end until c
+    //
+    // The false exit of `a` is threaded through the `break` at ip4. The
+    // `break` at ip7 has the same target, but the first `if` cannot end
+    // there: the jump of `b` from ip6 to ip8 would leave its block.
+    let source = decompile_frame(
+        1,
+        &[b"a", b"f", b"b", b"c"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 8),
+            u(Opcode::GetGlobal, 1),
+            ab(Opcode::Call, 0, 0),
+            s(Opcode::Jump, 5),
+            u(Opcode::GetGlobal, 2),
+            s(Opcode::JumpFalse, 1),
+            s(Opcode::Jump, 2),
+            u(Opcode::GetGlobal, 3),
+            s(Opcode::JumpFalse, -10),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "repeat\n",
+            "    if a then\n",
+            "        f()\n",
+            "    end\n",
+            "    do\n",
+            "        break\n",
+            "    end\n",
+            "    if b then\n",
+            "        break\n",
+            "    end\n",
+            "until c\n",
+        )
+    );
+}
+
+#[test]
+fn does_not_thread_jumps_through_the_head_of_a_loop() {
+    // while 1 do do break end if a then f() end break end
+    //
+    // The closing jump at ip6 goes to ip0, which is itself a `break` to ip7.
+    // The compiler does not thread jumps that far, so the false exit of `a`
+    // to ip7 comes from the `break` at ip5, and the `if` ends there.
+    let source = decompile_frame(
+        1,
+        &[b"a", b"f"],
+        &[
+            s(Opcode::Jump, 6),
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 4),
+            u(Opcode::GetGlobal, 1),
+            ab(Opcode::Call, 0, 0),
+            s(Opcode::Jump, 1),
+            s(Opcode::Jump, -7),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "while 1 do\n",
+            "    do\n",
+            "        break\n",
+            "    end\n",
+            "    if a then\n",
+            "        f()\n",
+            "    end\n",
+            "    break\n",
+            "end\n",
+        )
+    );
+}
+
+#[test]
+fn gives_a_contested_else_block_to_the_if_that_needs_it() {
+    // repeat
+    //     if a then f() if b then f() end break else break end
+    // until c
+    //
+    // The false exits of `a` and `b` both go to ip13. The `else` block at
+    // ip10 would fit either `if`, but only `b` can end at the `break` at ip8
+    // and leave an owner for the block.
+    let source = decompile_frame(
+        1,
+        &[b"a", b"f", b"b", b"c"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 11),
+            u(Opcode::GetGlobal, 1),
+            ab(Opcode::Call, 0, 0),
+            u(Opcode::GetGlobal, 2),
+            s(Opcode::JumpFalse, 7),
+            u(Opcode::GetGlobal, 1),
+            ab(Opcode::Call, 0, 0),
+            s(Opcode::Jump, 4),
+            s(Opcode::Jump, 1),
+            s(Opcode::Jump, 2),
+            u(Opcode::GetGlobal, 3),
+            s(Opcode::JumpFalse, -13),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "repeat\n",
+            "    if a then\n",
+            "        f()\n",
+            "        if b then\n",
+            "            f()\n",
+            "        end\n",
+            "        break\n",
+            "    else\n",
+            "        break\n",
+            "    end\n",
+            "until c\n",
+        )
+    );
+}
+
+#[test]
+fn keeps_breaks_at_the_start_of_nested_loops_out_of_ifs() {
+    // repeat if a then repeat do break end break until b end until c
+    //
+    // The two `break`s at ip2 and ip3 look like a jump over an `else` block
+    // that starts with a `break`, but the `until` condition at ip5 jumps back
+    // across them.
+    let source = decompile_frame(
+        1,
+        &[b"a", b"b", b"c"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 4),
+            s(Opcode::Jump, 3),
+            s(Opcode::Jump, 2),
+            u(Opcode::GetGlobal, 1),
+            s(Opcode::JumpFalse, -4),
+            u(Opcode::GetGlobal, 2),
+            s(Opcode::JumpFalse, -8),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "repeat\n",
+            "    if a then\n",
+            "        repeat\n",
+            "            do\n",
+            "                break\n",
+            "            end\n",
+            "            break\n",
+            "        until b\n",
+            "    end\n",
+            "until c\n",
+        )
+    );
+
+    // if a then f() end repeat repeat break until b until c
+    //
+    // The false exit of `a` is threaded through the `break` at ip4 to ip7,
+    // inside the outer loop. The `if` ends at ip4, where both loops start.
+    let source = decompile_frame(
+        1,
+        &[b"a", b"f", b"b", b"c"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 5),
+            u(Opcode::GetGlobal, 1),
+            ab(Opcode::Call, 0, 0),
+            s(Opcode::Jump, 2),
+            u(Opcode::GetGlobal, 2),
+            s(Opcode::JumpFalse, -3),
+            u(Opcode::GetGlobal, 3),
+            s(Opcode::JumpFalse, -5),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "if a then\n",
+            "    f()\n",
+            "end\n",
+            "repeat\n",
+            "    repeat\n",
+            "        break\n",
+            "    until b\n",
+            "until c\n",
+        )
+    );
+}
+
+#[test]
 fn wraps_breaks_and_returns_before_other_statements_in_blocks() {
     // while a do do break end g() end
     // do return 1 end g()
