@@ -214,6 +214,46 @@ fn reconstructs_short_circuit_and_comparison_values() {
 }
 
 #[test]
+fn keeps_double_negations() {
+    // x = not not a or b
+    //
+    // Only the inner `not` is an OP_NOT. The outer one is encoded in the
+    // OP_JMPF at ip2, which produces `1` rather than the value of `a`.
+    let source = decompile_frame(
+        1,
+        &[b"x", b"a", b"b"],
+        &[
+            u(Opcode::GetGlobal, 1),
+            op(Opcode::Not),
+            s(Opcode::JumpFalse, 4),
+            u(Opcode::GetGlobal, 2),
+            s(Opcode::Jump, 3),
+            u(Opcode::Pop, 1),
+            op(Opcode::PushNilJump),
+            s(Opcode::PushInt, 1),
+            u(Opcode::SetGlobal, 0),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(source, "x = ((not (not a)) or b)\n");
+
+    // if not not a then b() end
+    let source = decompile_frame(
+        1,
+        &[b"a", b"b"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            op(Opcode::Not),
+            s(Opcode::JumpTrue, 2),
+            u(Opcode::GetGlobal, 1),
+            ab(Opcode::Call, 0, 0),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(source, "if (not (not a)) then\n    b()\nend\n");
+}
+
+#[test]
 fn reconstructs_values_that_mix_and_with_or() {
     // x = a and b or c
     // y = a < b and c or d
