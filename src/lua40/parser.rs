@@ -1963,7 +1963,20 @@ impl<'a> Parser<'a> {
         };
         let shape = match until {
             Some(shape) => shape,
-            None => branch::discover(&self.cfg, ip, base)?,
+            None => {
+                let end = match mode {
+                    Mode::Block(scope) => scope.end,
+                    _ => self.cfg.end(),
+                };
+                let loop_exit = self.loops.last().map(|frame| frame.exit);
+                // The tests of nested `if`s may read as one condition. An
+                // `else` block that belongs to a test before the last one
+                // shows that another `if` starts after that test.
+                branch::discover(&self.cfg, ip, base, |atoms, _, exit| {
+                    let earlier = atoms.split_last().map_or(atoms, |(_, earlier)| earlier);
+                    !self.any_owns_else(earlier, end, exit, loop_exit)
+                })?
+            }
         };
         match shape {
             Shape::Value {
@@ -2061,6 +2074,16 @@ impl<'a> Parser<'a> {
         Ok(end)
     }
 
+    /// Check whether an `else` block that starts with a `break` belongs to the
+    /// test of one of `atoms` (see [`Cfg::threaded_else`]).
+    fn any_owns_else(&self, atoms: &[Atom], end: Ip, exit: Ip, loop_exit: Option<Ip>) -> bool {
+        atoms.iter().filter(|atom| atom.target == exit).any(|atom| {
+            self.cfg
+                .threaded_else(atom.fallthrough(), end, exit, loop_exit)
+                .is_some()
+        })
+    }
+
     /// Reconstruct the statement whose condition `cond` holds when control
     /// reaches `body` and fails when it reaches `exit`.
     ///
@@ -2110,6 +2133,11 @@ impl<'a> Parser<'a> {
             Some(_) => Ip(scope.end.0.saturating_sub(1)),
             None => scope.end,
         };
+        let loop_exit = self.loops.last().map(|frame| frame.exit);
+        let exit = self
+            .cfg
+            .threaded_else(body, end, exit, loop_exit)
+            .unwrap_or(exit);
         let Some(exit) = self.cfg.threaded_end(body, end, exit) else {
             return if exit < body {
                 Error::new_parser(format!(
@@ -2210,7 +2238,7 @@ impl<'a> Parser<'a> {
     /// Discover the `until` condition of the `repeat` loop in `[head, end)`,
     /// if the condition starting with the jump at `first` is one.
     fn discover_until(&self, first: Ip, base: u32, head: Ip, end: Ip) -> Option<Shape> {
-        branch::discover_condition(&self.cfg, first, base, |body, exit| {
+        branch::discover_condition(&self.cfg, first, base, |_, body, exit| {
             body == end && exit == head
         })
     }
@@ -2248,8 +2276,12 @@ impl<'a> Parser<'a> {
         let condition = branch::first_atom(&self.cfg, head, base)
             .filter(|&jump| jump < back)
             .and_then(|jump| {
-                branch::discover_condition(&self.cfg, jump, base, |body, false_exit| {
-                    body <= back && self.cfg.chain_reaches(exit, false_exit)
+                branch::discover_condition(&self.cfg, jump, base, |atoms, body, false_exit| {
+                    // A test that has an `else` block belongs to an `if` at
+                    // the start of the body.
+                    body <= back
+                        && self.cfg.chain_reaches(exit, false_exit)
+                        && !self.any_owns_else(atoms, back, false_exit, Some(exit))
                 })
             })
             .and_then(|shape| match shape {

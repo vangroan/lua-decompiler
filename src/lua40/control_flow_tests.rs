@@ -653,6 +653,90 @@ fn reconstructs_breaks_out_of_repeat_loops() {
 }
 
 #[test]
+fn finds_else_blocks_that_start_with_a_break() {
+    // while z do if a then f() else do break end g() end end
+    //
+    // The `else` block starts with the `break` at ip7, so the false exit of
+    // `a` is threaded to ip11, where `z` exits to as well. The jump at ip6
+    // over the `else` block is threaded to the loop head. Together with the
+    // `break` after it, it shows that `a` is not part of the `while`
+    // condition.
+    let source = decompile_frame(
+        1,
+        &[b"z", b"a", b"f", b"g"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 9),
+            u(Opcode::GetGlobal, 1),
+            s(Opcode::JumpFalse, 7),
+            u(Opcode::GetGlobal, 2),
+            ab(Opcode::Call, 0, 0),
+            s(Opcode::Jump, -7),
+            s(Opcode::Jump, 3),
+            u(Opcode::GetGlobal, 3),
+            ab(Opcode::Call, 0, 0),
+            s(Opcode::Jump, -11),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "while z do\n",
+            "    if a then\n",
+            "        f()\n",
+            "    else\n",
+            "        do\n",
+            "            break\n",
+            "        end\n",
+            "        g()\n",
+            "    end\n",
+            "end\n",
+        )
+    );
+
+    // if a then f() else repeat do break end g() until b end h()
+    //
+    // The `break` at ip5 leaves the loop inside the `else` block, so the
+    // false exit of `a` is threaded to the end of that block, ip10.
+    let source = decompile_frame(
+        1,
+        &[b"a", b"f", b"g", b"b", b"h"],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::JumpFalse, 8),
+            u(Opcode::GetGlobal, 1),
+            ab(Opcode::Call, 0, 0),
+            s(Opcode::Jump, 5),
+            s(Opcode::Jump, 4),
+            u(Opcode::GetGlobal, 2),
+            ab(Opcode::Call, 0, 0),
+            u(Opcode::GetGlobal, 3),
+            s(Opcode::JumpFalse, -5),
+            u(Opcode::GetGlobal, 4),
+            ab(Opcode::Call, 0, 0),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        source,
+        concat!(
+            "if a then\n",
+            "    f()\n",
+            "else\n",
+            "    repeat\n",
+            "        do\n",
+            "            break\n",
+            "        end\n",
+            "        g()\n",
+            "    until b\n",
+            "end\n",
+            "h()\n",
+        )
+    );
+}
+
+#[test]
 fn wraps_breaks_and_returns_before_other_statements_in_blocks() {
     // while a do do break end g() end
     // do return 1 end g()
