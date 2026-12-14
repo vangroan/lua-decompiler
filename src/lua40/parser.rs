@@ -48,7 +48,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use super::ast::{
-    is_lua_name, Assign, BinExpr, BinOp, Block, Call, Expr, Field, FuncName, Function,
+    as_lua_name, is_lua_name, Assign, BinExpr, BinOp, Block, Call, Expr, Field, FuncName, Function,
     FunctionStmt, GenericFor, Ident, IfBlock, Index, Lit, LocalVar, Node, NumericFor, RepeatLoop,
     Stmt, Syntax, TableCons, UnaryExpr, UnaryOp, Var, WhileLoop,
 };
@@ -608,7 +608,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Look up an entry of the prototype's string constant table.
-    fn string_constant(&self, string_id: u32) -> Result<&'a str> {
+    fn string_constant(&self, string_id: u32) -> Result<&'a [u8]> {
         let proto: &'a Proto = self.proto;
         let index = usize::try_from(string_id)
             .map_err(|_| Error::new_parser("string constant index cannot be represented"))?;
@@ -616,8 +616,19 @@ impl<'a> Parser<'a> {
             .constants
             .strings
             .get(index)
-            .map(String::as_str)
+            .map(Vec::as_slice)
             .ok_or_else(|| Error::new_parser(format!("string constant {string_id} is missing")))
+    }
+
+    /// Look up a string constant that names a global or a method.
+    ///
+    /// Such a name is written bare, where the source has no escapes, so it
+    /// must be text. Constants used as values or keys have no such limit.
+    fn name_constant(&self, string_id: u32) -> Result<&'a str> {
+        let bytes = self.string_constant(string_id)?;
+        std::str::from_utf8(bytes).map_err(|_| {
+            Error::new_parser(format!("name \"{}\" is not UTF-8", bytes.escape_ascii()))
+        })
     }
 
     fn emit_node(&mut self, ip: Ip, node: Node) -> Result<()> {
@@ -851,7 +862,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_get_global(&mut self, ip: Ip, string_id: u32) -> Result<()> {
-        let name = self.string_constant(string_id)?;
+        let name = self.name_constant(string_id)?;
         self.push_expr(ip, Expr::Access(Ident::new(name)))
     }
 
@@ -885,7 +896,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_set_global(&mut self, ip: Ip, string_id: u32) -> Result<()> {
-        let name = self.string_constant(string_id)?;
+        let name = self.name_constant(string_id)?;
         let rhs = self.pop_expr()?;
         self.emit_node(ip, Node::Stmt(assignment(Var::Name(Ident::new(name)), rhs)))
     }
@@ -1265,7 +1276,7 @@ impl<'a> Parser<'a> {
     /// Emitted only for method calls `t:name(...)`; the two slots are
     /// resolved by the call that consumes them.
     fn parse_push_self(&mut self, ip: Ip, string_id: u32) -> Result<()> {
-        let name = Ident::new(self.string_constant(string_id)?);
+        let name = Ident::new(self.name_constant(string_id)?);
         let object = self.pop_expr()?;
         self.reserve_stack(2)?;
         self.push_slot(ip, Slot::Method { object, name })?;
@@ -1566,7 +1577,7 @@ impl<'a> Parser<'a> {
                     Var::Name(Ident::new(self.local_name(*stack_offset, ip)?))
                 }
                 Op::SetGlobal { string_id } => {
-                    Var::Name(Ident::new(self.string_constant(*string_id)?))
+                    Var::Name(Ident::new(self.name_constant(*string_id)?))
                 }
                 _ => {
                     let (Some(table), Some(key)) = (prefixes.next(), prefixes.next()) else {
@@ -2591,8 +2602,8 @@ fn assignment(target: Var, rhs: Expr) -> Stmt {
             Index {
                 table: Expr::Access(table),
                 key: Expr::Literal(Lit::Str(key)),
-            } if is_lua_name(&key) => {
-                let key = Ident::new(key);
+            } if as_lua_name(&key).is_some() => {
+                let key = Ident::new(String::from_utf8_lossy(&key));
                 if func
                     .params
                     .first()
@@ -2627,8 +2638,9 @@ fn reserved_names(root: &Proto) -> HashSet<String> {
             if let Op::GetGlobal { string_id } | Op::SetGlobal { string_id } = op {
                 let global = usize::try_from(*string_id)
                     .ok()
-                    .and_then(|index| proto.constants.strings.get(index));
-                names.extend(global.cloned());
+                    .and_then(|index| proto.constants.strings.get(index))
+                    .and_then(|name| std::str::from_utf8(name).ok());
+                names.extend(global.map(str::to_owned));
             }
         }
         names.extend(proto.locals.iter().map(|local| local.varname.clone()));

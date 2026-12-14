@@ -2,7 +2,7 @@
 use std::fmt::Write as FmtWrite;
 
 use super::ast::{
-    is_lua_name, Assign, BinExpr, BinOp, Block, Call, Expr, Field, FuncName, Function,
+    as_lua_name, is_lua_name, Assign, BinExpr, BinOp, Block, Call, Expr, Field, FuncName, Function,
     FunctionStmt, GenericFor, Ident, IfBlock, Index, Lit, LocalVar, Node, NumericFor, RepeatLoop,
     Stmt, Syntax, TableCons, UnaryExpr, UnaryOp, Var, WhileLoop,
 };
@@ -11,8 +11,21 @@ use crate::errors::{Error, Result};
 /// Return the key as a name when it can be written with name sugar.
 fn key_as_name(key: &Expr) -> Option<&str> {
     match key {
-        Expr::Literal(Lit::Str(text)) if is_lua_name(text) => Some(text),
+        Expr::Literal(Lit::Str(text)) => as_lua_name(text),
         _ => None,
+    }
+}
+
+/// Check whether an expression is written as a number with a minus sign.
+///
+/// The compiler folds the minus of `-2` into its constant, so such a literal
+/// has no [`UnaryExpr`], but it is still read back as a unary minus.
+fn is_negative_number(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(Lit::Int(value)) => *value < 0,
+        // The sign bit also covers `-0.0`, which is written with its minus.
+        Expr::Literal(Lit::Num(value)) => value.is_sign_negative(),
+        _ => false,
     }
 }
 
@@ -331,36 +344,86 @@ impl Scribe {
             }
             Lit::Str(value) => {
                 write!(f, "\"")?;
-                for character in value.chars() {
-                    match character {
-                        '"' => write!(f, "\\\"")?,
-                        '\\' => write!(f, "\\\\")?,
-                        '\u{0007}' => write!(f, "\\a")?,
-                        '\u{0008}' => write!(f, "\\b")?,
-                        '\u{000c}' => write!(f, "\\f")?,
-                        '\n' => write!(f, "\\n")?,
-                        '\r' => write!(f, "\\r")?,
-                        '\t' => write!(f, "\\t")?,
-                        '\u{000b}' => write!(f, "\\v")?,
-                        character if character.is_control() => {
-                            write!(f, "\\{:03}", u32::from(character))?
-                        }
-                        character => write!(f, "{character}")?,
-                    }
-                }
+                self.fmt_string_bytes(f, value)?;
                 write!(f, "\"")?;
             }
         }
         Ok(())
     }
 
+    /// Format the bytes between the quotes of a string literal.
+    ///
+    /// Source text is UTF-8, but a Lua string may hold any bytes. Printable
+    /// UTF-8 text is written as it is. Control characters and bytes that are
+    /// not UTF-8 are written as escapes, so that the literal always compiles
+    /// back to the same bytes.
+    fn fmt_string_bytes(&self, f: &mut impl FmtWrite, bytes: &[u8]) -> Result<()> {
+        for chunk in bytes.utf8_chunks() {
+            for character in chunk.valid().chars() {
+                match character {
+                    '"' => write!(f, "\\\"")?,
+                    '\\' => write!(f, "\\\\")?,
+                    '\u{0007}' => write!(f, "\\a")?,
+                    '\u{0008}' => write!(f, "\\b")?,
+                    '\u{000c}' => write!(f, "\\f")?,
+                    '\n' => write!(f, "\\n")?,
+                    '\r' => write!(f, "\\r")?,
+                    '\t' => write!(f, "\\t")?,
+                    '\u{000b}' => write!(f, "\\v")?,
+                    // U+0080 to U+009F are control characters of two bytes.
+                    character if character.is_control() => {
+                        self.fmt_byte_escapes(f, character.encode_utf8(&mut [0; 4]).as_bytes())?
+                    }
+                    character => write!(f, "{character}")?,
+                }
+            }
+            self.fmt_byte_escapes(f, chunk.invalid())?;
+        }
+        Ok(())
+    }
+
+    /// Format each byte as a decimal escape, `\ddd`.
+    ///
+    /// An escape stands for one byte, not for a character. It always has
+    /// three digits, the most that Lua reads, so a digit after it stays
+    /// separate.
+    fn fmt_byte_escapes(&self, f: &mut impl FmtWrite, bytes: &[u8]) -> Result<()> {
+        for byte in bytes {
+            write!(f, "\\{byte:03}")?;
+        }
+        Ok(())
+    }
+
+    /// Format an operand that binds to the operator next to it more tightly
+    /// than a unary minus does.
+    ///
+    /// A negative number needs parentheses there. The base of a power does,
+    /// because `-2 ^ 2` is `-(2 ^ 2)` in Lua, and so does the operand of a
+    /// minus, because `--2` starts a comment. Other operators keep the minus
+    /// with the number, and all other compound operands already have
+    /// parentheses.
+    fn fmt_tight_operand(&mut self, f: &mut impl FmtWrite, operand: &Expr) -> Result<()> {
+        if !is_negative_number(operand) {
+            return self.fmt_expr(f, operand);
+        }
+        write!(f, "(")?;
+        self.fmt_expr(f, operand)?;
+        write!(f, ")")?;
+        Ok(())
+    }
+
     fn fmt_unary_expr(&mut self, f: &mut impl FmtWrite, unary_expr: &UnaryExpr) -> Result<()> {
         write!(f, "(")?;
         match unary_expr.op {
-            UnaryOp::Minus => write!(f, "-")?,
-            UnaryOp::Not => write!(f, "not ")?,
+            UnaryOp::Minus => {
+                write!(f, "-")?;
+                self.fmt_tight_operand(f, &unary_expr.rhs)?;
+            }
+            UnaryOp::Not => {
+                write!(f, "not ")?;
+                self.fmt_expr(f, &unary_expr.rhs)?;
+            }
         }
-        self.fmt_expr(f, &unary_expr.rhs)?;
         write!(f, ")")?;
         Ok(())
     }
@@ -374,7 +437,10 @@ impl Scribe {
 
     /// Format a binary expression without its enclosing parentheses.
     fn fmt_binary_operands(&mut self, f: &mut impl FmtWrite, bin_expr: &BinExpr) -> Result<()> {
-        self.fmt_expr(f, &bin_expr.lhs)?;
+        match bin_expr.op {
+            BinOp::Pow => self.fmt_tight_operand(f, &bin_expr.lhs)?,
+            _ => self.fmt_expr(f, &bin_expr.lhs)?,
+        }
         let op = match bin_expr.op {
             BinOp::Add => "+",
             BinOp::Sub => "-",

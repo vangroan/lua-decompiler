@@ -464,7 +464,9 @@ pub(super) struct Local {
 
 #[derive(Debug)]
 pub(super) struct Constants {
-    pub(super) strings: Box<[String]>,
+    /// Raw bytes of each string, without the terminating NUL. Lua strings
+    /// have no encoding, so they need not be UTF-8.
+    pub(super) strings: Box<[Vec<u8>]>,
     pub(super) numbers: Box<[f64]>,
     /// Nested function prototypes, referenced by `OP_CLOSURE`.
     pub(super) protos: Box<[Proto]>,
@@ -808,7 +810,7 @@ impl<'a> Decoder<'a> {
             ))
             .into();
         }
-        let source = self.read_string(&format!("{path} source"))?;
+        let source = self.read_debug_string(&format!("{path} source"))?;
         let line_defined = self.read_i32(&format!("{path} line-defined"))?;
         let num_params = self.read_nonnegative_u32(&format!("{path} parameter count"))?;
         let is_vararg = match self.read_u8(&format!("{path} vararg flag"))? {
@@ -840,18 +842,30 @@ impl<'a> Decoder<'a> {
         })
     }
 
-    fn read_string(&mut self, label: &str) -> Result<String> {
+    /// Read a string of debug information, such as a source or local name.
+    ///
+    /// Bytes that are not UTF-8 are replaced: this text only appears in
+    /// messages and as names, and [`is_lua_name`] accepts no replaced name.
+    ///
+    /// [`is_lua_name`]: super::ast::is_lua_name
+    fn read_debug_string(&mut self, label: &str) -> Result<String> {
+        let bytes = self.read_string(label)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Read a string: a `size_t` length that counts the terminating NUL,
+    /// then the bytes. The length of a null string is 0.
+    fn read_string(&mut self, label: &str) -> Result<Vec<u8>> {
         let len = self.read_size_t(&format!("{label} length"))?;
         if len == 0 {
-            return Ok(String::new());
+            return Ok(Vec::new());
         }
 
         let mut bytes = self.read_bytes(len, label)?;
         if bytes.pop() != Some(0) {
             return Error::new_decoder(format!("{label} is not NUL-terminated")).into();
         }
-        String::from_utf8(bytes)
-            .map_err(|error| Error::new_decoder(format!("{label} is not UTF-8: {error}")))
+        Ok(bytes)
     }
 
     fn read_size_t(&mut self, label: &str) -> Result<usize> {
@@ -871,7 +885,7 @@ impl<'a> Decoder<'a> {
         })?;
         for index in 0..count {
             locals.push(Local {
-                varname: self.read_string(&format!("{path} local {index} name"))?,
+                varname: self.read_debug_string(&format!("{path} local {index} name"))?,
                 startpc: self.read_nonnegative_u32(&format!("{path} local {index} start"))?,
                 endpc: self.read_nonnegative_u32(&format!("{path} local {index} end"))?,
             });
@@ -2517,7 +2531,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn rejects_non_end_terminator_and_non_utf8_strings() {
+    fn rejects_non_end_terminator() {
         let missing_end = make_chunk(
             Layout::new(Endian::Little, 4, 4, 4, 8),
             Some(b"x"),
@@ -2526,16 +2540,105 @@ pub(super) mod tests {
         );
         let error = decode(&missing_end).expect_err("OP_END must terminate code");
         assert!(error.to_string().contains("does not end with OP_END"));
+    }
 
-        let mut invalid_string = make_chunk(
-            Layout::new(Endian::Little, 4, 4, 4, 8),
-            Some(b"x"),
-            &[],
-            &[0],
+    #[test]
+    fn keeps_the_bytes_of_strings_in_any_encoding() {
+        // In Latin-1: s = "caf\xe9" .. "1\xff2"
+        // In UTF-8:   s = "caf\xc3\xa9" .. "\xc2\x852"
+        // Then:       s = t["caf\xe9"] .. "\0001"
+        //
+        // Bytes that are not UTF-8 are escaped, and so are both bytes of
+        // U+0085, a control character. The source name is not UTF-8 either.
+        let chunk = make_table_chunk(
+            b"\xff.lua",
+            &[
+                b"s",
+                b"caf\xe9",
+                b"1\xff2",
+                b"caf\xc3\xa9",
+                b"\xc2\x852",
+                b"t",
+                b"\x001",
+            ],
+            &[
+                op_u(Opcode::PushString, 1),
+                op_u(Opcode::PushString, 2),
+                op_u(Opcode::Concat, 2),
+                op_u(Opcode::SetGlobal, 0),
+                op_u(Opcode::PushString, 3),
+                op_u(Opcode::PushString, 4),
+                op_u(Opcode::Concat, 2),
+                op_u(Opcode::SetGlobal, 0),
+                op_u(Opcode::GetGlobal, 5),
+                op_u(Opcode::GetDotted, 1),
+                op_u(Opcode::PushString, 6),
+                op_u(Opcode::Concat, 2),
+                op_u(Opcode::SetGlobal, 0),
+                0,
+            ],
         );
-        invalid_string[21 + 4] = 0xff;
-        let error = decode(&invalid_string).expect_err("invalid UTF-8 string must fail");
-        assert!(error.to_string().contains("source is not UTF-8"));
+        assert_eq!(
+            decompile(&chunk).expect("strings in any encoding should decompile"),
+            concat!(
+                "s = (\"caf\\233\" .. \"1\\2552\")\n",
+                "s = (\"caf\u{e9}\" .. \"\\194\\1332\")\n",
+                "s = (t[\"caf\\233\"] .. \"\\0001\")\n",
+            )
+        );
+    }
+
+    #[test]
+    fn rejects_names_that_are_not_utf8() {
+        // A global is written bare, so its name cannot be escaped.
+        let chunk = make_table_chunk(
+            b"names",
+            &[b"caf\xe9"],
+            &[op_u(Opcode::GetGlobal, 0), op_u(Opcode::SetGlobal, 0), 0],
+        );
+        let error = decompile(&chunk).expect_err("the global has no source form");
+        assert!(error.contains(r#"name "caf\xe9" is not UTF-8"#), "{error}");
+    }
+
+    #[test]
+    fn parenthesizes_negative_numbers_next_to_tighter_operators() {
+        // x = (-2) ^ 2
+        // x = (-2.5) ^ -2
+        // x = -(-2.5)
+        // x = -2 * 3
+        //
+        // The compiler folds the minus into each constant. Without the
+        // parentheses, the first two would negate the power, and the third
+        // would start a comment.
+        let chunk = make_chunk_with_tables(
+            Layout::new(Endian::Little, 4, 4, 4, 8),
+            Some(b"negative"),
+            &[b"x"],
+            &[2.5],
+            &[],
+            &[
+                op_s(Opcode::PushInt, -2),
+                op_s(Opcode::PushInt, 2),
+                Opcode::Pow as u64,
+                op_u(Opcode::SetGlobal, 0),
+                op_u(Opcode::PushNegNum, 0),
+                op_s(Opcode::PushInt, -2),
+                Opcode::Pow as u64,
+                op_u(Opcode::SetGlobal, 0),
+                op_u(Opcode::PushNegNum, 0),
+                Opcode::Minus as u64,
+                op_u(Opcode::SetGlobal, 0),
+                op_s(Opcode::PushInt, -2),
+                op_s(Opcode::PushInt, 3),
+                Opcode::Mult as u64,
+                op_u(Opcode::SetGlobal, 0),
+                0,
+            ],
+        );
+        assert_eq!(
+            decompile(&chunk).expect("negative operands should decompile"),
+            "x = ((-2) ^ 2)\nx = ((-2.5) ^ -2)\nx = (-(-2.5))\nx = (-2 * 3)\n"
+        );
     }
 
     #[test]
