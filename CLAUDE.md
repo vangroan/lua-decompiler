@@ -82,7 +82,11 @@ round trip that passes locally covers only one chunk layout.
 - `src/lua40/structure.rs` - the rules that find where `if`, `else` and loop
   conditions begin and end, and which jumps are a `break`.
 - `src/lua40/parser.rs` - bytecode-to-AST parser, VM-stack reconstruction,
-  structured control flow, nested functions, and local naming.
+  structured control flow, and nested functions.
+- `src/lua40/stack.rs` - operand-stack slots, what each may be used for, and
+  their conversion into expressions.
+- `src/lua40/naming.rs` - generated local names, and the names that they must
+  avoid.
 - `src/lua40/ast.rs` - syntax tree types and AST helper methods.
 - `src/lua40/scribe.rs` - AST-to-Lua source formatter.
 - `src/lua40/test_*.rs` - end-to-end tests; see [Tests](#tests).

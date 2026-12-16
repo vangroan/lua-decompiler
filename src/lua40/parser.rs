@@ -30,25 +30,7 @@
 //! # Local names
 //!
 //! Locals are named from the chunk's debug information when it has it, and
-//! are given generated names otherwise. Lua 4.0 resolves names in ways that
-//! a careless choice breaks:
-//!
-//! - A local hides a global of the same name, so a generated name must not
-//!   be the name of a global that the function reads or writes.
-//! - A nested function may not read a global whose name is a local active
-//!   in an enclosing function ("cannot access a variable in outer scope"),
-//!   and `%name` is an error when the nested function itself has a visible
-//!   local `name`.
-//!
-//! Generated names therefore avoid every global name and every debug name of
-//! the chunk, and the names visible in the enclosing functions. Within one
-//! function they are never reused, so each refers to one stack slot only.
-//!
-//! A value on the operand stack may turn out to be a local only after a
-//! nested function in its scope has been parsed and named. That function
-//! cannot refer to the local, so sharing a name would be valid, but hard to
-//! read. The name of the local then avoids those generated in the nested
-//! function instead.
+//! are given generated names otherwise: see [`super::naming`].
 //!
 //! # Methods
 //!
@@ -64,11 +46,13 @@ use std::rc::Rc;
 use super::ast::{
     as_lua_name, is_lua_name, Assign, BinExpr, BinOp, Block, Call, Expr, Field, FuncName, Function,
     FunctionStmt, GenericFor, Ident, IfBlock, IfClause, Index, Lit, LocalVar, Node, NumericFor,
-    RepeatLoop, Stmt, Syntax, TableCons, UnaryExpr, UnaryOp, Var, WhileLoop,
+    RepeatLoop, Stmt, Syntax, UnaryExpr, UnaryOp, Var, WhileLoop,
 };
 use super::branch::{Atom, BoolNode, BoolTree, Shape, ValueTail};
 use super::cfg::{Branch, Cfg, Ip, Test, MULT_RET};
 use super::decoder::{Op, Proto};
+use super::naming::{method_names, reserved_names, ClosureNames, Namer};
+use super::stack::{expression_list, value_list, Slot, StackValue, TableBuilder};
 use super::structure::{Condition, IfRanges, Scope, Structure};
 use crate::errors::{Error, Result};
 
@@ -89,8 +73,6 @@ const LFIELDS_PER_FLUSH: u32 = 62;
 /// long rather than nested, such as `elseif` clauses and `a + b + c`, do not
 /// count.
 pub(super) const DEFAULT_MAX_NESTING: usize = 200;
-
-const ASCII_CHARS: [u8; 26] = *b"abcdefghijklmnopqrstuvwxyz";
 
 pub(super) struct Parser<'a> {
     proto: &'a Proto,
@@ -170,97 +152,12 @@ enum Mode {
     Expr,
 }
 
-/// Value in one operand-stack slot above the active locals.
-#[derive(Debug)]
-struct StackValue {
-    /// Instruction that pushed the value.
-    origin: Ip,
-    slot: Slot,
-}
-
-/// Contents of an operand-stack slot.
-///
-/// Most slots hold a finished expression. The others hold values that only
-/// specific instructions may consume, so they cannot be turned into an
-/// expression until that instruction has run.
-#[derive(Debug)]
-enum Slot {
-    /// Finished expression.
-    Expr(Expr),
-    /// Table pushed by `OP_CREATETABLE` whose constructor fields are still
-    /// being stored by `OP_SETLIST` and `OP_SETMAP`.
-    Table(TableBuilder),
-    /// Method function `object.name` pushed by `OP_PUSHSELF`.
-    ///
-    /// Always directly below a [`Slot::Receiver`]; the pair is consumed by
-    /// the `OP_CALL` or `OP_TAILCALL` of a method call `object:name(...)`.
-    Method { object: Expr, name: Ident },
-    /// Copy of the method's receiver object, pushed by `OP_PUSHSELF` as the
-    /// implicit first call argument. The expression lives in the
-    /// [`Slot::Method`] below it so that it is written only once.
-    Receiver,
-    /// Call that keeps all of its results (`OP_CALL A MULT_RET`).
-    ///
-    /// The reference compiler leaves a call open only as the last
-    /// expression of an argument or return list (`explist1` in
-    /// `lparser.c`), and the instruction right after it consumes every
-    /// value up to the stack top: the enclosing `OP_CALL`, or the
-    /// `OP_TAILCALL` or `OP_RETURN` of a `return`. Its results, however many,
-    /// are modelled as this one slot, which only such a list may consume.
-    OpenCall(Box<Call>),
-    /// First of the values of a call adjusted to `results` values, two or
-    /// more (`OP_CALL A B` with `1 < B < MULT_RET`), followed by
-    /// `results - 1` [`Slot::MoreResults`].
-    ///
-    /// `adjust_mult_assign` in `lparser.c` adjusts a call that ends the
-    /// value list of a multiple assignment or `local` declaration to the
-    /// number of variables left, so only those statements consume it.
-    MultiCall { call: Box<Call>, results: u32 },
-    /// Later value of a [`Slot::MultiCall`] below it.
-    MoreResults,
-    /// Call whose results are all discarded (`OP_CALL A 0`), ending the
-    /// value list of an assignment with more values than targets, as in
-    /// `a = f(), g()`.
-    ///
-    /// Unlike a call statement, it is evaluated before the assignment
-    /// stores its values. It takes no stack slot in the virtual machine;
-    /// the assignment right after it removes it before counting slots.
-    Discarded(Box<Call>),
-}
-
-/// Table constructor under construction on the operand stack.
-#[derive(Debug)]
-struct TableBuilder {
-    cons: TableCons,
-    /// Field count from the `OP_CREATETABLE` operand.
-    ///
-    /// The reference compiler patches this operand with the exact number of
-    /// fields in the constructor, so a constructor is complete when this many
-    /// fields have been stored.
-    declared: u32,
-    /// Number of fields stored so far, both positional and named.
-    stored: u32,
-    /// Number of positional fields stored so far.
-    positional: u32,
-    /// Whether the constructor has moved on to its second part.
-    second_part: bool,
-}
-
 struct Local {
     name: String,
     stack_offset: u32,
     /// Declaration statement of the local. `None` for locals that have no
     /// statement of their own: parameters and loop control variables.
     declared: Option<NodePosition>,
-}
-
-/// Names generated in a nested function.
-struct ClosureNames {
-    /// The `OP_CLOSURE` that creates the function.
-    ip: Ip,
-    /// Names generated for the locals of the function and of all functions
-    /// nested in it.
-    names: HashSet<String>,
 }
 
 /// Position of a syntax node in the parser's node buffer.
@@ -272,21 +169,6 @@ struct NodePosition {
     ip: Ip,
     /// Index among the nodes of that instruction.
     index: usize,
-}
-
-/// Generator of local names for a function whose chunk has no debug names.
-struct Namer {
-    /// Set of characters that can be used to generate names.
-    chars: Box<[u8]>,
-    count: usize,
-    /// Names that generated names must avoid in the whole chunk: see
-    /// [`reserved_names`].
-    reserved: Rc<HashSet<String>>,
-    /// Names of the locals visible in the enclosing functions where the
-    /// function is created.
-    outer: HashSet<String>,
-    /// Names generated so far.
-    generated: HashSet<String>,
 }
 
 // ============================================================================
@@ -360,7 +242,7 @@ impl<'a> Parser<'a> {
             until: None,
             local_end: 0,
             locals: vec![],
-            local_namer: Namer::new(&ASCII_CHARS, reserved, outer),
+            local_namer: Namer::new(reserved, outer),
             closures: vec![],
             nesting: 0,
             max_nesting: DEFAULT_MAX_NESTING,
@@ -719,13 +601,8 @@ impl<'a> Parser<'a> {
     /// Look up an entry of the prototype's string constant table.
     fn string_constant(&self, string_id: u32) -> Result<&'a [u8]> {
         let proto: &'a Proto = self.proto;
-        let index = usize::try_from(string_id)
-            .map_err(|_| Error::new_parser("string constant index cannot be represented"))?;
         proto
-            .constants
-            .strings
-            .get(index)
-            .map(Vec::as_slice)
+            .string_constant(string_id)
             .ok_or_else(|| Error::new_parser(format!("string constant {string_id} is missing")))
     }
 
@@ -1453,16 +1330,7 @@ impl<'a> Parser<'a> {
     /// `OP_CREATETABLE U`: `- -> {}`, where `U` is the constructor's field
     /// count.
     fn parse_create_table(&mut self, ip: Ip, declared: u32) -> Result<()> {
-        self.push_slot(
-            ip,
-            Slot::Table(TableBuilder {
-                cons: TableCons::default(),
-                declared,
-                stored: 0,
-                positional: 0,
-                second_part: false,
-            }),
-        )
+        self.push_slot(ip, Slot::Table(TableBuilder::new(declared)))
     }
 
     /// `OP_SETTABLE A B`: `t i a_(A-3)..a_1 v -> (pops B values)`, storing
@@ -1553,12 +1421,12 @@ impl<'a> Parser<'a> {
         let first_index = block_index
             .checked_mul(LFIELDS_PER_FLUSH)
             .ok_or_else(|| Error::new_parser("SETLIST block index overflows"))?;
-        if first_index != builder.positional {
+        if first_index != builder.positional() {
             return Error::new_parser(format!(
                 "SETLIST block {block_index} stores from index {} but the constructor \
                  has {} positional fields",
                 u64::from(first_index) + 1,
-                builder.positional
+                builder.positional()
             ))
             .into();
         }
@@ -1779,171 +1647,6 @@ impl<'a> Parser<'a> {
             .into(),
             None => Err(err_stack_underflow()),
         }
-    }
-}
-
-impl StackValue {
-    /// Convert the slot into a finished expression.
-    ///
-    /// Fails for slots that only a specific instruction may consume: a
-    /// constructor that has not stored all of its declared fields, or the
-    /// slots of a method call.
-    fn into_expr(self) -> Result<Expr> {
-        match self.slot {
-            Slot::Expr(expr) => Ok(expr),
-            Slot::Table(builder) => builder.finish(),
-            Slot::Method { .. } | Slot::Receiver => Error::new_parser(format!(
-                "method value pushed by PUSHSELF at ip{} is used outside a call",
-                self.origin
-            ))
-            .into(),
-            Slot::OpenCall(_) => Error::new_parser(format!(
-                "call at ip{} keeps all of its results, but its value is used \
-                 where only the last value of an argument or return list may be",
-                self.origin
-            ))
-            .into(),
-            Slot::MultiCall { results, .. } => Error::new_parser(format!(
-                "call at ip{} is adjusted to {results} results, but only one of them is used",
-                self.origin
-            ))
-            .into(),
-            Slot::MoreResults => Error::new_parser(format!(
-                "extra result of the call at ip{} is used on its own",
-                self.origin
-            ))
-            .into(),
-            Slot::Discarded(_) => Error::new_parser(format!(
-                "call at ip{} returns no value, but its value is used",
-                self.origin
-            ))
-            .into(),
-        }
-    }
-}
-
-/// Convert the value list of an assignment or declaration, bottom value
-/// first, into expressions.
-///
-/// A call adjusted to several results ([`Slot::MultiCall`] and its
-/// [`Slot::MoreResults`]) becomes one expression, and must end the list,
-/// as `adjust_mult_assign` in `lparser.c` only adjusts the last value. A
-/// discarded call ([`Slot::Discarded`]) must end it too.
-fn value_list(values: Vec<StackValue>) -> Result<Vec<Expr>> {
-    let count = values.len();
-    let mut values = values.into_iter().enumerate();
-    let mut exprs = Vec::new();
-    while let Some((index, value)) = values.next() {
-        match value.slot {
-            Slot::MultiCall { call, results } => {
-                let results = usize::try_from(results)
-                    .map_err(|_| Error::new_parser("call result count cannot be represented"))?;
-                if index + results != count {
-                    return Error::new_parser(format!(
-                        "call at ip{} provides {results} values but does not end its value list",
-                        value.origin
-                    ))
-                    .into();
-                }
-                for (_, more) in values.by_ref() {
-                    if !matches!(more.slot, Slot::MoreResults) {
-                        return Error::new_parser(format!(
-                            "value pushed at ip{} sits among the results of the call at ip{}",
-                            more.origin, value.origin
-                        ))
-                        .into();
-                    }
-                }
-                exprs.push(Expr::Call(call));
-            }
-            Slot::Discarded(call) if index + 1 == count => exprs.push(Expr::Call(call)),
-            slot => exprs.push(
-                StackValue {
-                    slot,
-                    origin: value.origin,
-                }
-                .into_expr()?,
-            ),
-        }
-    }
-    Ok(exprs)
-}
-
-/// Convert the values of an argument or return list, bottom value first,
-/// into expressions.
-///
-/// Only the last value may be an open call ([`Slot::OpenCall`]), which
-/// passes on all of its results. A call written last in such a list always
-/// compiles to an open call, so a call truncated to one result
-/// (`OP_CALL A 1`) cannot be last: Lua 4.0 has no syntax for it, because
-/// parentheses do not truncate results as they do in Lua 5.
-fn expression_list(values: impl IntoIterator<Item = StackValue>) -> Result<Vec<Expr>> {
-    let mut values = values.into_iter().peekable();
-    let mut exprs = Vec::new();
-    while let Some(value) = values.next() {
-        let last = values.peek().is_none();
-        match value.slot {
-            Slot::OpenCall(call) if last => exprs.push(Expr::Call(call)),
-            Slot::Expr(Expr::Call(_)) if last => {
-                return Error::new_parser(format!(
-                    "call at ip{} returns one value but ends an argument or return list, \
-                     which has no Lua 4.0 source form",
-                    value.origin
-                ))
-                .into()
-            }
-            _ => exprs.push(value.into_expr()?),
-        }
-    }
-    Ok(exprs)
-}
-
-impl TableBuilder {
-    /// Append a field in source order.
-    ///
-    /// Lua 4.0 constructors have at most one positional and one named part
-    /// (`{1, 2; x = 3}` or `{x = 3; 1, 2}`), so the field kind may change at
-    /// most once.
-    fn push_field(&mut self, field: Field) -> Result<()> {
-        if self.stored >= self.declared {
-            return Error::new_parser(format!(
-                "table constructor stores more than its {} declared fields",
-                self.declared
-            ))
-            .into();
-        }
-        let changes_kind = self
-            .cons
-            .fields
-            .last()
-            .is_some_and(|last| last.is_positional() != field.is_positional());
-        if changes_kind {
-            if self.second_part {
-                return Error::new_parser(
-                    "table constructor has more than one positional and one named part",
-                )
-                .into();
-            }
-            self.second_part = true;
-        }
-        if field.is_positional() {
-            self.positional += 1;
-        }
-        self.stored += 1;
-        self.cons.fields.push(field);
-        Ok(())
-    }
-
-    /// Finish the constructor, checking that every declared field was stored.
-    fn finish(self) -> Result<Expr> {
-        if self.stored != self.declared {
-            return Error::new_parser(format!(
-                "table constructor declares {} fields but stores {}",
-                self.declared, self.stored
-            ))
-            .into();
-        }
-        Ok(Expr::Table(Box::new(self.cons)))
     }
 }
 
@@ -2725,111 +2428,5 @@ fn function_target(target: &Var) -> Option<(Ident, Option<Ident>)> {
             }
             _ => None,
         },
-    }
-}
-
-/// Collect the names that generated local names must avoid in a chunk:
-/// every global that a function of the chunk reads or writes, every debug
-/// local name, and `arg` and `self`, which the language gives fixed
-/// meanings in function headers.
-fn reserved_names(root: &Proto) -> HashSet<String> {
-    let mut names: HashSet<String> = ["arg", "self"].map(str::to_owned).into();
-    let mut pending = vec![root];
-    while let Some(proto) = pending.pop() {
-        for op in &proto.ops {
-            if let Op::GetGlobal { string_id } | Op::SetGlobal { string_id } = op {
-                let global = usize::try_from(*string_id)
-                    .ok()
-                    .and_then(|index| proto.constants.strings.get(index))
-                    .and_then(|name| std::str::from_utf8(name).ok());
-                names.extend(global.map(str::to_owned));
-            }
-        }
-        names.extend(proto.locals.iter().map(|local| local.varname.clone()));
-        pending.extend(proto.constants.protos.iter());
-    }
-    names
-}
-
-/// Collect the names of the methods that the functions of a chunk call, as in
-/// `object:name()`. `OP_PUSHSELF` is emitted for nothing else.
-///
-/// The result is empty if the chunk uses a global named `self`: a parameter
-/// of that name would hide it, or make it an error for a nested function to
-/// read it.
-fn method_names(root: &Proto) -> HashSet<String> {
-    let mut names = HashSet::new();
-    let mut pending = vec![root];
-    while let Some(proto) = pending.pop() {
-        let name_constant = |string_id: u32| {
-            usize::try_from(string_id)
-                .ok()
-                .and_then(|index| proto.constants.strings.get(index))
-                .and_then(|name| std::str::from_utf8(name).ok())
-        };
-        for op in &proto.ops {
-            match op {
-                Op::PushSelf { string_id } => {
-                    names.extend(name_constant(*string_id).map(str::to_owned));
-                }
-                Op::GetGlobal { string_id } | Op::SetGlobal { string_id }
-                    if name_constant(*string_id) == Some("self") =>
-                {
-                    return HashSet::new();
-                }
-                _ => {}
-            }
-        }
-        pending.extend(proto.constants.protos.iter());
-    }
-    names
-}
-
-impl Namer {
-    fn new(char_set: &[u8], reserved: Rc<HashSet<String>>, outer: HashSet<String>) -> Self {
-        Self {
-            chars: char_set.into(),
-            count: 0,
-            reserved,
-            outer,
-            generated: HashSet::new(),
-        }
-    }
-
-    /// Generate the next name that is a valid Lua name and not reserved.
-    fn next(&mut self) -> String {
-        self.next_avoiding(|_| false)
-    }
-
-    /// Generate the next name as [`Self::next`] does, skipping the names for
-    /// which `avoid` is true. Skipped names are not generated later either.
-    fn next_avoiding(&mut self, avoid: impl Fn(&str) -> bool) -> String {
-        loop {
-            let name = self.next_candidate();
-            if is_lua_name(&name)
-                && !self.reserved.contains(&name)
-                && !self.outer.contains(&name)
-                && !avoid(&name)
-            {
-                self.generated.insert(name.clone());
-                return name;
-            }
-        }
-    }
-
-    fn next_candidate(&mut self) -> String {
-        // Determine the length of the name to generate,
-        // depending on whether we've wrapped the available character set.
-        let len = self.count / self.chars.len();
-        let mut buf = String::new();
-
-        for i in 0..len + 1 {
-            let c = self.chars[(self.count + i) % self.chars.len()];
-            buf.push(c as char);
-        }
-
-        self.count += 1;
-
-        buf
     }
 }
