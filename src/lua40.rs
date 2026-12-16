@@ -35,8 +35,10 @@ mod ast;
 mod branch;
 mod cfg;
 mod decoder;
+mod naming;
 mod parser;
 mod scribe;
+mod stack;
 mod structure;
 #[cfg(test)]
 mod test_assignment;

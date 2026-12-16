@@ -467,6 +467,13 @@ impl Proto {
     pub fn nested(&self) -> &[Proto] {
         &self.constants.protos
     }
+
+    /// Look up the string constant at `string_id`, an index into this
+    /// function's string table. `None` if the table has no such entry.
+    pub(super) fn string_constant(&self, string_id: u32) -> Option<&[u8]> {
+        let index = usize::try_from(string_id).ok()?;
+        self.constants.strings.get(index).map(Vec::as_slice)
+    }
 }
 
 /// Debug information for local variable.
