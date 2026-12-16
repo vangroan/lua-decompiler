@@ -26,7 +26,7 @@ const CHUNK_SIGNATURE: [u8; 4] = *b"\x1bLua";
 
 /// Decompile compiled Lua 4.0 chunks.
 #[derive(Parser, Debug)]
-#[command(name = "luad")]
+#[command(name = "luad", version)]
 struct Cli {
     /// Compiled chunk to decompile; with --batch, any number of chunks and
     /// directories

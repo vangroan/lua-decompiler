@@ -61,6 +61,20 @@ fn stdout(output: &Output) -> String {
 }
 
 #[test]
+fn prints_its_version() {
+    let directory = scratch_directory("version");
+
+    let output = luad(&directory, &["--version"]);
+
+    assert!(output.status.success());
+    // The release workflow compares this line with the version it releases.
+    assert_eq!(
+        stdout(&output),
+        format!("luad {}\n", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
 fn prints_the_source_of_one_chunk() {
     let directory = scratch_directory("one_chunk");
     write_files(&directory, &[("a.sco", &valid_chunk())]);
