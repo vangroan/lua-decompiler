@@ -35,7 +35,7 @@ const MISMATCHES_SHOWN: usize = 10;
 /// Lua sources whose compiled main chunks must survive a round trip.
 ///
 /// They cover each construct the decompiler reconstructs.
-const FIXTURES: [&str; 58] = [
+const FIXTURES: [&str; 64] = [
     // Statements and expressions.
     "x = 1 y = -2.5 z = \"text\\n\" w = nil",
     "x = (a + 1) * b / c ^ 2 - -d",
@@ -88,6 +88,15 @@ const FIXTURES: [&str; 58] = [
     "function v(a, ...) return arg end function w(...) local n = arg.n return n end",
     "local f = function(x) return x * 2 end g(f, function() h() end)",
     "t = {1, function() end; x = function(a) return a end}",
+    // Methods that the chunk calls, which `infer_self` finds. A method in a
+    // method can read the outer `self` only under another name, and a global
+    // `self` must stay reachable.
+    "function t:m(y) return self.v + y end function t:n(...) return self:m(arg.n) end t:n(1)",
+    "function t:m() function u.m(a) return %self, a end return self end t:m()",
+    "function t:m() function u:m() return self end return self end t:m()",
+    "function t.m(a) return a, self end t:m()",
+    "function t.m(a) return function() return self end end t:m()",
+    "function t.m() return 1 end t.k = {m = function(a) return a end} t:m()",
     // Upvalues, and generated names that must not capture globals.
     "local x = 1 function f(a) return %x + %y + a end",
     "local a = 1 function f(b) local c = b return %a + c + d end e = a",
@@ -110,6 +119,10 @@ const FIXTURES: [&str; 58] = [
     "s = f(a .. b, c) .. g() .. \"x\"",
     "local s = \"a\" .. (b or c) .. e .. (d and f)",
 ];
+
+/// Ways to round trip a source: whether to strip its chunk, and whether to
+/// infer `self`, which only affects stripped chunks.
+const MODES: [(bool, bool); 3] = [(false, false), (true, false), (true, true)];
 
 /// The reference compiler, `luac` 4.0, built by the `luac40` crate.
 struct Luac {
@@ -325,8 +338,9 @@ struct Decompiled {
     params: String,
 }
 
-fn decompile(proto: &Proto) -> Result<Decompiled, String> {
+fn decompile(proto: &Proto, infer_self: bool) -> Result<Decompiled, String> {
     let syntax = Parser::new(proto)
+        .infer_self(infer_self)
         .parse()
         .map_err(|error| error.to_string())?;
     let mut body = String::new();
@@ -381,11 +395,14 @@ fn assert_no_mismatches(mismatches: &[Mismatch], checked: usize) {
 
 /// Compile `source`, decompile it, and check that the result compiles back
 /// to the same bytecode. `name` identifies the source in failure reports.
+///
+/// `infer_self` is the setting of [`Parser::infer_self`].
 fn round_trip_source(
     luac: &Luac,
     name: &str,
     source: &str,
     strip: bool,
+    infer_self: bool,
 ) -> Result<(), Box<Mismatch>> {
     let original = decode(
         &luac
@@ -394,12 +411,12 @@ fn round_trip_source(
     );
     let mismatch = |source: String, reason: String| {
         Box::new(Mismatch {
-            location: format!("{name} (stripped: {strip})"),
+            location: format!("{name} (stripped: {strip}, infer self: {infer_self})"),
             source,
             reason,
         })
     };
-    let decompiled = decompile(&original)
+    let decompiled = decompile(&original, infer_self)
         .map_err(|error| mismatch(source.to_owned(), format!("does not decompile: {error}")))?
         .body;
     let chunk = match luac.compile(&decompiled, strip) {
@@ -422,11 +439,11 @@ fn round_trip_fixtures() {
     let mut checked = 0;
     for fixture in FIXTURES {
         // With debug information the decompiler uses the original local
-        // names; without it, generated ones.
-        for strip in [false, true] {
+        // names; without it, generated ones, or an inferred `self`.
+        for (strip, infer_self) in MODES {
             checked += 1;
-            if let Err(mismatch) = round_trip_source(&luac, &format!("{fixture:?}"), fixture, strip)
-            {
+            let name = format!("{fixture:?}");
+            if let Err(mismatch) = round_trip_source(&luac, &name, fixture, strip, infer_self) {
                 mismatches.push(*mismatch);
             }
         }
@@ -466,17 +483,17 @@ fn round_trip_lua_test_suite() {
             .iter()
             .find(|(script, _)| *script == name)
             .map(|(_, reason)| *reason);
-        for strip in [false, true] {
+        for (strip, infer_self) in MODES {
             checked += 1;
             match (
-                round_trip_source(&luac, &name, &source, strip),
+                round_trip_source(&luac, &name, &source, strip, infer_self),
                 known_failure,
             ) {
                 (Ok(()), None) => {}
                 (Err(mismatch), Some(reason)) if mismatch.reason.contains(reason) => {}
                 (Err(mismatch), _) => mismatches.push(*mismatch),
                 (Ok(()), Some(_)) => panic!(
-                    "{name} (stripped: {strip}) now survives its round trip: \
+                    "{name} (stripped: {strip}, infer self: {infer_self}) now survives its round trip: \
                      remove it from SUITE_KNOWN_FAILURES"
                 ),
             }
@@ -529,7 +546,7 @@ fn collect_candidates<'p>(
     candidates: &mut Vec<Candidate<'p>>,
     skipped: &mut usize,
 ) {
-    if let Ok(decompiled) = decompile(proto) {
+    if let Ok(decompiled) = decompile(proto, false) {
         candidates.push(Candidate {
             location,
             proto,

@@ -45,6 +45,15 @@ struct Cli {
     /// chunk fails, or if there are none.
     #[arg(long, conflicts_with = "disassemble")]
     batch: bool,
+
+    /// Guess which functions of a stripped chunk are methods
+    ///
+    /// Writes `function t.m(a, b)` as `function t:m(b)`, with the first
+    /// parameter named `self`, if the same chunk calls a method of that name,
+    /// as in `x:m()`. The bytecode does not record which form the source used,
+    /// so the guess can be wrong, but both forms compile to the same bytecode.
+    #[arg(long, conflicts_with = "disassemble")]
+    infer_self: bool,
 }
 
 fn main() -> ExitCode {
@@ -71,7 +80,7 @@ fn main() -> ExitCode {
 fn run() -> Result<ExitCode, Box<dyn Error>> {
     let args = Cli::parse();
     if args.batch {
-        return Ok(run_batch(&args.paths));
+        return Ok(run_batch(&args.paths, args.infer_self));
     }
 
     let [path] = args.paths.as_slice() else {
@@ -86,7 +95,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         // TODO: Should decode return a chunk (with header info)?
         print!("{}", lua40::Decoder::new(&read_chunk(path)?).decode()?);
     } else {
-        println!("{}", decompile(path)?);
+        println!("{}", decompile(path, args.infer_self)?);
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -101,10 +110,14 @@ fn read_chunk(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 /// Decompile the chunk in the file at `path` to source text.
-fn decompile(path: &Path) -> Result<String, Box<dyn Error>> {
+///
+/// `infer_self` is the `--infer-self` option.
+fn decompile(path: &Path, infer_self: bool) -> Result<String, Box<dyn Error>> {
     let code = read_chunk(path)?;
     let main_proto = lua40::Decoder::new(&code).decode()?;
-    let syntax = lua40::Parser::new(&main_proto).parse()?;
+    let syntax = lua40::Parser::new(&main_proto)
+        .infer_self(infer_self)
+        .parse()?;
     let mut source = String::new();
     lua40::Scribe::new().fmt_syntax(&mut source, &syntax)?;
     Ok(source)
@@ -114,7 +127,7 @@ fn decompile(path: &Path) -> Result<String, Box<dyn Error>> {
 /// totals.
 ///
 /// One bad file does not stop the others from being checked.
-fn run_batch(paths: &[PathBuf]) -> ExitCode {
+fn run_batch(paths: &[PathBuf], infer_self: bool) -> ExitCode {
     let mut succeeded = 0;
     let mut failed = 0;
     let mut report = |path: &Path, result: Result<(), String>| match result {
@@ -131,7 +144,7 @@ fn run_batch(paths: &[PathBuf]) -> ExitCode {
     for path in paths {
         visit_chunks(path, &mut |path, found| {
             let result = match found {
-                Ok(()) => check_chunk(path),
+                Ok(()) => check_chunk(path, infer_self),
                 Err(error) => Err(error.to_string()),
             };
             report(path, result);
@@ -150,8 +163,8 @@ fn run_batch(paths: &[PathBuf]) -> ExitCode {
 ///
 /// A panic is a bug in the decompiler. It is reported as a failure of this
 /// chunk, so that a batch still checks the chunks after it.
-fn check_chunk(path: &Path) -> Result<(), String> {
-    match panic::catch_unwind(|| decompile(path).map_err(|error| error.to_string())) {
+fn check_chunk(path: &Path, infer_self: bool) -> Result<(), String> {
+    match panic::catch_unwind(|| decompile(path, infer_self).map_err(|error| error.to_string())) {
         Ok(result) => result.map(|_source| ()),
         Err(_) => Err("internal error: the decompiler panicked".to_owned()),
     }

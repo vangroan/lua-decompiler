@@ -1439,8 +1439,17 @@ pub(super) mod tests {
     use crate::lua40::{Parser, Scribe};
 
     pub(in crate::lua40) fn decompile(chunk: &[u8]) -> std::result::Result<String, String> {
+        decompile_with(chunk, false)
+    }
+
+    /// Decompile a chunk, choosing whether [`Parser::infer_self`] is enabled.
+    pub(in crate::lua40) fn decompile_with(
+        chunk: &[u8],
+        infer_self: bool,
+    ) -> std::result::Result<String, String> {
         let proto = decode(chunk).map_err(|error| error.to_string())?;
         let syntax = Parser::new(&proto)
+            .infer_self(infer_self)
             .parse()
             .map_err(|error| error.to_string())?;
         let mut source = String::new();

@@ -26,6 +26,37 @@ fn valid_chunk() -> Vec<u8> {
     chunk
 }
 
+/// Compiled chunk of `function t:m() end t:m()`, stripped, in the same layout
+/// as [`valid_chunk`].
+fn method_chunk() -> Vec<u8> {
+    let int = |value: u32| value.to_le_bytes();
+    // Arguments above the 6-bit opcode: U, or A above a 9-bit B.
+    let u = |opcode: u32, argument: u32| int(argument << 6 | opcode);
+    let ab = |opcode: u32, a: u32, b: u32| int(a << 15 | b << 6 | opcode);
+    // The header is the same: the signature, 8 layout bytes and a number.
+    let mut chunk = valid_chunk()[..5 + 8 + 8].to_vec();
+    // Main function: no source name, line 0, no parameters, not vararg.
+    chunk.extend([int(0), int(0), int(0)].concat());
+    chunk.push(0);
+    // A stack of 3 slots, no locals or lines, and the strings "t" and "m".
+    chunk.extend([int(3), int(0), int(0), int(2)].concat());
+    chunk.extend([&int(2)[..], b"t\0", &int(2)[..], b"m\0"].concat());
+    // No numbers and one nested function: one parameter, a stack of one
+    // slot, no locals, lines or constants, and the instruction END.
+    chunk.extend([int(0), int(1)].concat());
+    chunk.extend([int(0), int(0), int(1)].concat());
+    chunk.push(0);
+    chunk.extend([int(1), int(0), int(0), int(0), int(0), int(0)].concat());
+    chunk.extend([int(1), int(0)].concat());
+    // GETGLOBAL t, PUSHSTRING m, CLOSURE 0 0, SETTABLE 3 3,
+    // GETGLOBAL t, PUSHSELF m, CALL 0 0, END.
+    chunk.extend(int(8));
+    chunk.extend([u(12, 0), u(7, 1), ab(48, 0, 0)].concat());
+    chunk.extend([ab(20, 3, 3), u(12, 0), u(16, 1)].concat());
+    chunk.extend([ab(2, 0, 0), int(0)].concat());
+    chunk
+}
+
 /// Create an empty directory for the files of one test.
 fn scratch_directory(test: &str) -> PathBuf {
     let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
@@ -161,4 +192,30 @@ fn rejects_batches_without_chunks_and_several_files_without_batch() {
     assert!(!output.status.success());
     let message = String::from_utf8_lossy(&output.stderr);
     assert!(message.contains("use --batch"), "{message}");
+}
+
+#[test]
+fn infers_self_when_decompiling_but_not_when_disassembling() {
+    let directory = scratch_directory("infer_self");
+    write_files(
+        &directory,
+        &[("a.sco", &valid_chunk()), ("method.sco", &method_chunk())],
+    );
+
+    let output = luad(&directory, &["method.sco"]);
+    assert!(output.status.success());
+    assert!(stdout(&output).starts_with("function t.m(a)\n"));
+
+    let output = luad(&directory, &["--infer-self", "method.sco"]);
+    assert!(output.status.success());
+    assert!(stdout(&output).starts_with("function t:m()\n"));
+
+    let output = luad(&directory, &["--batch", "--infer-self", "."]);
+    assert!(output.status.success());
+    assert!(stdout(&output).ends_with("2 ok, 0 failed\n"));
+
+    let output = luad(&directory, &["--disassemble", "--infer-self", "a.sco"]);
+    assert!(!output.status.success());
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("cannot be used with"), "{message}");
 }

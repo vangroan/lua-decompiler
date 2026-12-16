@@ -16,6 +16,29 @@ it from source with `cargo build --release`.
   directories, which it searches for compiled Lua chunks of any file name. It
   prints one line for each chunk, with the error if there is one, and then the
   totals. It fails if any chunk does, or if it finds none.
+- `luad --infer-self <chunk.sco>` guesses which functions are methods.
+
+### Methods in stripped chunks
+
+`function t:m(b)` and `function t.m(self, b)` compile to the same bytecode. Only
+the debug name `self` tells them apart, and stripped chunks do not have it. By
+default `luad` writes such functions with an explicit first parameter:
+`function t.m(a, b)`.
+
+With `--infer-self`, a function stored as `t.m` is written as `function t:m(...)`
+if the same chunk calls a method of that name on any object, as in `x:m()`. This
+is a guess:
+
+- Methods that are only called from other chunks or from the host program are
+  not found.
+- An ordinary function that shares its name with a called method is also written
+  as a method.
+- Functions in table constructors, as in `t = {m = function(a) end}`, are never
+  changed, because Lua has no method form for them.
+- Nothing is inferred where the name `self` would clash: in a chunk that uses a
+  global `self`, or for a method that captures the `self` of another one.
+
+The output compiles to the same bytecode with and without the option.
 
 ## Releasing
 
