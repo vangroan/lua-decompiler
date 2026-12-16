@@ -37,6 +37,8 @@ mod cfg;
 mod control_flow_tests;
 mod decoder;
 #[cfg(test)]
+mod expression_tests;
+#[cfg(test)]
 mod function_tests;
 #[cfg(test)]
 mod nesting_tests;
@@ -44,6 +46,8 @@ mod parser;
 #[cfg(test)]
 mod round_trip_tests;
 mod scribe;
+#[cfg(test)]
+mod test_support;
 
 pub use decoder::{Decoder, Opcode, Proto};
 pub use parser::Parser;

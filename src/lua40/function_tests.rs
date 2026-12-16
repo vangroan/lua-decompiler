@@ -7,9 +7,10 @@
 //! `stacks` reported by `luac -l`. The invalid fixtures are hand-written
 //! variations that no compiler produces.
 
-use super::control_flow_tests::{ab, op, s, u};
-use super::decoder::tests::{decompile, decompile_with, FunctionFixture};
 use super::decoder::Opcode;
+use super::test_support::{
+    ab, decompile_error, decompile_fixture, decompile_with, op, s, u, FunctionFixture,
+};
 
 /// Stripped function without parameters.
 fn function<'a>(
@@ -26,17 +27,6 @@ fn function<'a>(
         locals: &[],
         protos,
         instructions,
-    }
-}
-
-fn decompile_fixture(main: &FunctionFixture) -> String {
-    decompile(&main.chunk()).unwrap_or_else(|error| panic!("fixture should decompile: {error}"))
-}
-
-fn decompile_error(main: &FunctionFixture) -> String {
-    match decompile(&main.chunk()) {
-        Ok(source) => panic!("fixture should be rejected, got:\n{source}"),
-        Err(error) => error,
     }
 }
 
