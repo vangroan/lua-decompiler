@@ -238,19 +238,21 @@ impl<'a> Cfg<'a> {
     ///
     /// The reference compiler threads jumps through such chains, so a branch
     /// that logically ends at `from` may be encoded as a jump to `target`.
+    ///
+    /// A chain ends at its first backward jump, the closing jump of a `while`
+    /// loop. The compiler resolves that jump to the loop head right away, so
+    /// it never threads a jump on through a `break` at the head.
     pub(super) fn chain_reaches(&self, from: Ip, target: Ip) -> bool {
         let mut ip = from;
-        // A chain longer than the instruction count must contain a cycle.
-        for _ in 0..=self.ops.len() {
-            if ip == target {
-                return true;
-            }
+        // Every step moves forward, so the walk ends.
+        while ip != target {
             match self.branch(ip) {
-                Some(Branch::Jump { target: next }) => ip = next,
+                Some(Branch::Jump { target: next }) if next > ip => ip = next,
+                Some(Branch::Jump { target: next }) => return next == target,
                 _ => return false,
             }
         }
-        false
+        true
     }
 
     /// Find where a construct that logically exits to `target` ends, given
@@ -266,6 +268,58 @@ impl<'a> Cfg<'a> {
         }
         (from.0..=end.0).rev().map(Ip).find(|&ip| {
             matches!(self.branch(ip), Some(Branch::Jump { .. })) && self.chain_reaches(ip, target)
+        })
+    }
+
+    /// Find where an `if` statement without an `else` block ends, given that
+    /// its `then` block starts at `body`, its false exit is encoded as a jump
+    /// to `exit`, and it must end at or before `end`. `loop_exit` is the exit
+    /// of the innermost loop.
+    ///
+    /// This is [`Self::threaded_end`], except that several `break`s may lead
+    /// to `exit`. The statement ends at the last one that leaves a closed
+    /// block before it:
+    ///
+    /// ```text
+    /// if a then A end do break end if b then do break end end B
+    ///     a (false to exit); A; JMP exit; b (false to B); JMP exit; B
+    /// ```
+    ///
+    /// The second `break` cannot end the first `if`, because the jump of `b`
+    /// to `B` would leave the block.
+    ///
+    /// The same goes for an `exit` in range when the statement is followed by
+    /// nested loops that start with a `break`. The jump back to the outer
+    /// loop's head would enter a block that ends at `exit`:
+    ///
+    /// ```text
+    /// if a then A end repeat repeat do break end until b until c
+    ///     a (false to exit); A; head: JMP exit; b (false to head); exit:
+    ///     c (false to head)
+    /// ```
+    pub(super) fn threaded_if_end(
+        &self,
+        body: Ip,
+        end: Ip,
+        exit: Ip,
+        loop_exit: Option<Ip>,
+    ) -> Option<Ip> {
+        let last = self.threaded_end(body, end, exit)?;
+        if last == exit && !self.enters_block(body, last) {
+            return Some(last);
+        }
+        self.closing_jump(body, last, exit, loop_exit)
+            // Let the parser report the jump that does not fit.
+            .or(Some(last))
+    }
+
+    /// Find the last `OP_JMP` in `[body, end]` that leads to `exit` and leaves
+    /// a closed block between `body` and itself.
+    fn closing_jump(&self, body: Ip, end: Ip, exit: Ip, loop_exit: Option<Ip>) -> Option<Ip> {
+        (body.0..=end.0).rev().map(Ip).find(|&ip| {
+            matches!(self.branch(ip), Some(Branch::Jump { .. }))
+                && self.chain_reaches(ip, exit)
+                && self.is_closed_block(body, ip, [exit, exit], loop_exit)
         })
     }
 
@@ -296,27 +350,11 @@ impl<'a> Cfg<'a> {
         exit: Ip,
         loop_exit: Option<Ip>,
     ) -> Option<Ip> {
-        let mut elses: Vec<(Ip, Ip)> = (body.0.saturating_add(1)..end.0)
-            .map(Ip)
-            .filter_map(|start| {
-                let (Some(Branch::Jump { .. }), Some(Branch::Jump { target })) =
-                    (self.branch(start), self.branch(Ip(start.0 - 1)))
-                else {
-                    return None;
-                };
-                let starts_with_break = start != exit && self.chain_reaches(start, exit);
-                let skips_else = target != start
-                    && !loop_exit.is_some_and(|loop_exit| self.chain_reaches(loop_exit, target))
-                    // The `else` block must end inside the enclosing block.
-                    && self.threaded_end(start, end, target).is_some();
-                (starts_with_break && skips_else).then_some((start, target))
-            })
-            .collect();
+        let mut elses = self.breaking_elses(body, end, exit, loop_exit);
         let mut take_else = |body: Ip| {
-            let index = elses.iter().position(|&(start, target)| {
-                let skip = Ip(start.0 - 1);
-                body <= skip && self.is_then_block(body, skip, [target, exit], loop_exit)
-            })?;
+            let index = elses
+                .iter()
+                .position(|&else_| self.fits_else(body, else_, exit, loop_exit))?;
             Some(elses.remove(index).0)
         };
         for jump in (body.0..end.0).rev().map(Ip) {
@@ -327,27 +365,143 @@ impl<'a> Cfg<'a> {
         take_else(body)
     }
 
-    /// Check whether `[body, skip)` can be the `then` block that ends with the
-    /// jump at `skip` over an `else` block: no jump may enter or leave it,
-    /// other than
+    /// Find the `else` block of an `if` that [`Self::threaded_else`] matched
+    /// with an inner `if`, when the outer one cannot do without it.
     ///
-    /// - jumps of the condition to `body`;
-    /// - jumps to one of `exits` and to `loop_exit`, which are those of a
-    ///   `break` and of statements at the end of the block.
-    fn is_then_block(&self, body: Ip, skip: Ip, exits: [Ip; 2], loop_exit: Option<Ip>) -> bool {
-        (body.0..=skip.0).map(Ip).all(|ip| {
-            let entered = self
-                .incoming(ip)
+    /// ```text
+    /// if a then A if b then B end do break end else do break end end
+    ///     a (false to exit); A; b (false to exit); B; JMP exit; JMP end;
+    ///     start: JMP exit; end:
+    /// ```
+    ///
+    /// The `else` block fits `b` too, but then nothing after it could end the
+    /// `if` of `a`. If both ended at the first `break` instead, no `if` would
+    /// be left to own the `else` block.
+    ///
+    /// The arguments are those of [`Self::threaded_else`].
+    pub(super) fn contested_else(
+        &self,
+        body: Ip,
+        end: Ip,
+        exit: Ip,
+        loop_exit: Option<Ip>,
+    ) -> Option<Ip> {
+        if body <= exit && exit <= end {
+            return None;
+        }
+        let conditions = |from: Ip, to: Ip| {
+            (from.0..to.0).map(Ip).filter(|&jump| {
+                matches!(self.branch(jump), Some(Branch::Cond { target, .. }) if target == exit)
+            })
+        };
+        let last_end = self.closing_jump(body, end, exit, loop_exit);
+        let elses = self.breaking_elses(body, end, exit, loop_exit);
+        elses
+            .iter()
+            .filter(|&&else_| self.fits_else(body, else_, exit, loop_exit))
+            .filter(|&&else_| {
+                // Without the `else` block, the statement ends at `last_end`.
+                // The block then needs an owner after that point.
+                last_end.is_none_or(|last_end| {
+                    last_end < else_.0
+                        && !conditions(last_end, else_.0)
+                            .any(|jump| self.fits_else(jump.offset(1), else_, exit, loop_exit))
+                })
+            })
+            .map(|&(start, _)| start)
+            .find(|&start| {
+                // Every inner `if` with the same exit must still have an end
+                // inside the `then` block. A jump to a `break` that starts
+                // the body of its own `if`, as that of `b` in
+                // `if b or c then break end`, needs none.
+                let skip = Ip(start.0 - 1);
+                conditions(body, skip).all(|jump| {
+                    let inner = jump.offset(1);
+                    let holds_at_break = (inner.0..skip.0).map(Ip).any(|test| {
+                        let body = test.offset(1);
+                        matches!(self.branch(test), Some(Branch::Cond { .. }))
+                            && matches!(self.branch(body), Some(Branch::Jump { .. }))
+                            && self.chain_reaches(body, exit)
+                    });
+                    holds_at_break
+                        || self.closing_jump(inner, skip, exit, loop_exit).is_some()
+                        || elses.iter().any(|&else_| {
+                            else_.0 < start && self.fits_else(inner, else_, exit, loop_exit)
+                        })
+                })
+            })
+    }
+
+    /// Find the possible `else` blocks in `[body, end)` that start with a
+    /// `break` to `exit`, as their start and the target of the jump over them.
+    fn breaking_elses(&self, body: Ip, end: Ip, exit: Ip, loop_exit: Option<Ip>) -> Vec<(Ip, Ip)> {
+        (body.0.saturating_add(1)..end.0)
+            .map(Ip)
+            .filter_map(|start| {
+                let (Some(Branch::Jump { .. }), Some(Branch::Jump { target })) =
+                    (self.branch(start), self.branch(Ip(start.0 - 1)))
+                else {
+                    return None;
+                };
+                let starts_with_break = start != exit && self.chain_reaches(start, exit);
+                let skips_else = target != start
+                    && !loop_exit.is_some_and(|loop_exit| self.chain_reaches(loop_exit, target))
+                    // The `else` block must end inside the enclosing block. A
+                    // jump out of it, such as that of an `until` condition,
+                    // shows that the two `OP_JMP`s are `break`s of a loop
+                    // that started earlier. Jumps into the block are fine:
+                    // `exit` is inside it when the `break` leaves a loop at
+                    // the start of the block.
+                    && self.threaded_end(start, end, target).is_some_and(|else_end| {
+                        !self.leaves_block(start, else_end, [target, exit], loop_exit)
+                    });
+                (starts_with_break && skips_else).then_some((start, target))
+            })
+            .collect()
+    }
+
+    /// Check whether the `then` block at `body` can end right before an
+    /// `else` block found by [`Self::breaking_elses`].
+    fn fits_else(
+        &self,
+        body: Ip,
+        (start, target): (Ip, Ip),
+        exit: Ip,
+        loop_exit: Option<Ip>,
+    ) -> bool {
+        let skip = Ip(start.0 - 1);
+        body <= skip && self.is_closed_block(body, skip, [target, exit], loop_exit)
+    }
+
+    /// Check whether `[body, end)` can be the `then` block of an `if`, where
+    /// the instruction at `end` is the jump over the `else` block or a `break`
+    /// after the statement: no jump may enter or leave the block (see
+    /// [`Self::enters_block`] and [`Self::leaves_block`]).
+    fn is_closed_block(&self, body: Ip, end: Ip, exits: [Ip; 2], loop_exit: Option<Ip>) -> bool {
+        !self.enters_block(body, end) && !self.leaves_block(body, end, exits, loop_exit)
+    }
+
+    /// Check whether a jump from outside `[body, end]` enters `[body, end)`,
+    /// other than one from before the block to `body`.
+    fn enters_block(&self, body: Ip, end: Ip) -> bool {
+        (body.0..end.0).map(Ip).any(|ip| {
+            self.incoming(ip)
                 .iter()
-                .any(|&source| source > skip || (source < body && ip != body));
-            let leaves = ip < skip
-                && self.branch(ip).is_some_and(|branch| {
-                    let target = branch.target();
-                    !(body <= target && target <= skip
-                        || exits.contains(&target)
-                        || loop_exit.is_some_and(|exit| self.chain_reaches(exit, target)))
-                });
-            !entered && !leaves
+                .any(|&source| source > end || (source < body && ip != body))
+        })
+    }
+
+    /// Check whether a jump leaves `[body, end)` for anywhere but `end`, one
+    /// of `exits` or `loop_exit`. Jumps to those are the ones of a `break` and
+    /// of statements at the end of the block.
+    fn leaves_block(&self, body: Ip, end: Ip, exits: [Ip; 2], loop_exit: Option<Ip>) -> bool {
+        (body.0..end.0).map(Ip).any(|ip| {
+            self.branch(ip).is_some_and(|branch| {
+                let target = branch.target();
+                !(body <= target && target <= end
+                    || exits.contains(&target)
+                    || loop_exit.is_some_and(|exit| self.chain_reaches(exit, target)))
+            })
         })
     }
 

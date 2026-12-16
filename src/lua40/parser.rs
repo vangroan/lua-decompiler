@@ -2207,11 +2207,33 @@ impl<'a> Parser<'a> {
 
     /// Check whether an `else` block that starts with a `break` belongs to the
     /// test of one of `atoms` (see [`Cfg::threaded_else`]).
-    fn any_owns_else(&self, atoms: &[Atom], end: Ip, exit: Ip, loop_exit: Option<Ip>) -> bool {
-        atoms.iter().filter(|atom| atom.target == exit).any(|atom| {
-            self.cfg
-                .threaded_else(atom.fallthrough(), end, exit, loop_exit)
-                .is_some()
+    ///
+    /// The atoms are read as a condition that holds at `body` and fails at
+    /// `exit`. When the body starts with a `break`, a jump to the `break`'s
+    /// own target can be one to the body, as that of `a` in
+    /// `if not a or b then break end`. It can also be the false exit of an
+    /// `if` whose `else` block starts with another `break`:
+    ///
+    /// ```text
+    /// if a then if b then break end A else do break end B end
+    ///     a (false to loop exit); b (false to A); JMP loop exit; A; JMP end;
+    ///     JMP loop exit; B; end:
+    /// ```
+    fn any_owns_else(
+        &self,
+        atoms: &[Atom],
+        end: Ip,
+        (body, exit): (Ip, Ip),
+        loop_exit: Option<Ip>,
+    ) -> bool {
+        atoms.iter().any(|atom| {
+            let target = atom.target;
+            let threaded_to_body = target != body && self.cfg.chain_reaches(body, target);
+            (target == exit || threaded_to_body)
+                && self
+                    .cfg
+                    .threaded_else(atom.fallthrough(), end, target, loop_exit)
+                    .is_some()
         })
     }
 
@@ -2260,8 +2282,9 @@ impl<'a> Parser<'a> {
         let exit = self
             .cfg
             .threaded_else(body, end, exit, loop_exit)
+            .or_else(|| self.cfg.contested_else(body, end, exit, loop_exit))
             .unwrap_or(exit);
-        let Some(exit) = self.cfg.threaded_end(body, end, exit) else {
+        let Some(exit) = self.cfg.threaded_if_end(body, end, exit, loop_exit) else {
             return if exit < body {
                 Error::new_parser(format!(
                     "backward conditional branch to ip{exit} does not close an enclosing loop"
@@ -2286,7 +2309,11 @@ impl<'a> Parser<'a> {
             });
         let (then_end, else_range, end) = match escape {
             Some((jump, target)) if exit <= target && target <= end => {
-                (jump, Some((exit, target)), target)
+                let else_end = self
+                    .cfg
+                    .threaded_if_end(exit, end, target, loop_exit)
+                    .unwrap_or(target);
+                (jump, Some((exit, else_end)), else_end)
             }
             Some((jump, target)) if !self.is_break(target) => {
                 match self.cfg.threaded_end(exit, end, target) {
@@ -2384,9 +2411,9 @@ impl<'a> Parser<'a> {
         // The tests of nested `if`s may read as one condition. An `else`
         // block that belongs to a test before the last one shows that another
         // `if` starts after that test.
-        branch::discover(&self.cfg, first, base, |atoms, _, exit| {
+        branch::discover(&self.cfg, first, base, |atoms, body, exit| {
             let earlier = atoms.split_last().map_or(atoms, |(_, earlier)| earlier);
-            !self.any_owns_else(earlier, end, exit, loop_exit)
+            !self.any_owns_else(earlier, end, (body, exit), loop_exit)
         })
     }
 
@@ -2485,7 +2512,7 @@ impl<'a> Parser<'a> {
                     // the start of the body.
                     body <= back
                         && self.cfg.chain_reaches(exit, false_exit)
-                        && !self.any_owns_else(atoms, back, false_exit, Some(exit))
+                        && !self.any_owns_else(atoms, back, (body, false_exit), Some(exit))
                 })
             })
             .and_then(|shape| match shape {
