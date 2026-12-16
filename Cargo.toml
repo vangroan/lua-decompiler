@@ -1,6 +1,6 @@
 [package]
 name = "lua-decompiler"
-version = "0.2.0"
+version.workspace = true
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
@@ -9,12 +9,17 @@ edition = "2021"
 lto = "fat"
 codegen-units = 1
 
-[dependencies]
-clap = { version = "4.5.4", features = ["derive"] }
-
+# The library has no dependencies. Those of the command-line tools belong to
+# their own packages, so that users of the library do not build them.
+#
 # `tools/luac40` builds the reference Lua 4.0 compiler from `vendor/lua40`
 # and needs a C compiler. It is a separate member, outside the default
 # members, so that plain `cargo build` and `cargo test` do not need one.
 [workspace]
-members = ["tools/luac40", "tools/opcodes"]
-default-members = [".", "tools/opcodes"]
+members = ["tools/luac40", "tools/luad", "tools/opcodes"]
+default-members = [".", "tools/luad", "tools/opcodes"]
+
+# The library and `luad` are released together. The release workflow reads the
+# version of the library and compares it with `luad --version`.
+[workspace.package]
+version = "0.2.0"

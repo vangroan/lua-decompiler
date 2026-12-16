@@ -1,0 +1,10 @@
+[package]
+name = "luad"
+version.workspace = true
+edition = "2021"
+description = "Command-line decompiler for Lua 4.0 chunks"
+publish = false
+
+[dependencies]
+clap = { version = "4.5.4", features = ["derive"] }
+lua-decompiler = { path = "../.." }
