@@ -6,12 +6,11 @@
 //! are the `stacks` reported by `luac -l`. The invalid fixtures are
 //! hand-written variations that no compiler produces.
 
-use super::decoder::Opcode;
+use super::decoder::{Endian, Opcode};
 use super::test_support::{
     ab, decompile, decompile_error, decompile_fixture, make_chunk_with_tables, op, s, u,
     FunctionFixture, Layout,
 };
-use crate::reader::Endian;
 
 /// `MULT_RET` from `lopcodes.h`: the result count of an open call.
 const MULT_RET: u32 = 255;

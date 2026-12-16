@@ -6,12 +6,11 @@
 //! the expected output reproduces the fixture's bytecode. The invalid
 //! fixtures are hand-written variations that no compiler produces.
 
-use super::decoder::Opcode;
+use super::decoder::{Endian, Opcode};
 use super::test_support::{
     ab, decompile, decompile_frame, decompile_frame_error, make_chunk, make_chunk_with_tables, op,
     s, u, Layout,
 };
-use crate::reader::Endian;
 
 #[test]
 fn reconstructs_if_elseif_else_chains() {
