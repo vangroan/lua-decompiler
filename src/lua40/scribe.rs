@@ -3,8 +3,8 @@ use std::fmt::Write as FmtWrite;
 
 use super::ast::{
     as_lua_name, is_lua_name, Assign, BinExpr, BinOp, Block, Call, Expr, Field, FuncName, Function,
-    FunctionStmt, GenericFor, Ident, IfBlock, Index, Lit, LocalVar, Node, NumericFor, RepeatLoop,
-    Stmt, Syntax, TableCons, UnaryExpr, UnaryOp, Var, WhileLoop,
+    FunctionStmt, GenericFor, Ident, IfBlock, Index, Lit, LocalVar, NumericFor, RepeatLoop, Stmt,
+    Syntax, TableCons, UnaryExpr, UnaryOp, Var, WhileLoop,
 };
 use crate::errors::{Error, Result};
 
@@ -243,20 +243,12 @@ impl Scribe {
     }
 
     fn fmt_block(&mut self, f: &mut impl FmtWrite, block: &Block) -> Result<()> {
-        for node in &block.nodes {
+        for stmt in &block.stmts {
             self.fmt_indent(f)?;
-            self.fmt_node(f, node)?;
+            self.fmt_stmt(f, stmt)?;
         }
 
         Ok(())
-    }
-
-    fn fmt_node(&mut self, f: &mut impl FmtWrite, node: &Node) -> Result<()> {
-        match node {
-            Node::Stmt(stmt) => self.fmt_stmt(f, stmt),
-            // FIXME: Some expressions are valid statements, like Call. Can we detect this and wrap them in stmt?
-            Node::Expr(expr) => self.fmt_expr(f, expr),
-        }
     }
 
     fn fmt_stmt(&mut self, f: &mut impl FmtWrite, stmt: &Stmt) -> Result<()> {

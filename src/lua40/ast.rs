@@ -54,15 +54,7 @@ pub(super) struct Syntax {
 /// Block of statements.
 #[derive(Debug, Default)]
 pub struct Block {
-    // FIXME: Should this be statements?
-    pub nodes: Vec<Node>,
-}
-
-/// Syntax Node.
-#[derive(Debug)]
-pub enum Node {
-    Stmt(Stmt),
-    Expr(Expr),
+    pub stmts: Vec<Stmt>,
 }
 
 #[derive(Debug, Clone)]
@@ -392,36 +384,6 @@ impl Ident {
 impl fmt::Display for Ident {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self.text.as_str(), f)
-    }
-}
-
-impl From<Ident> for Node {
-    fn from(ident: Ident) -> Self {
-        Node::Expr(Expr::Access(ident))
-    }
-}
-
-impl From<Lit> for Node {
-    fn from(lit: Lit) -> Self {
-        Node::Expr(Expr::Literal(lit))
-    }
-}
-
-impl From<BinExpr> for Node {
-    fn from(bin_expr: BinExpr) -> Self {
-        Node::Expr(Expr::Binary(Box::new(bin_expr)))
-    }
-}
-
-impl From<UnaryExpr> for Node {
-    fn from(unary_expr: UnaryExpr) -> Self {
-        Node::Expr(Expr::Unary(Box::new(unary_expr)))
-    }
-}
-
-impl From<Call> for Node {
-    fn from(call: Call) -> Self {
-        Node::Expr(Expr::Call(Box::new(call)))
     }
 }
 
