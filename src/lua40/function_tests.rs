@@ -8,7 +8,7 @@
 //! variations that no compiler produces.
 
 use super::control_flow_tests::{ab, op, s, u};
-use super::decoder::tests::{decompile, FunctionFixture};
+use super::decoder::tests::{decompile, decompile_with, FunctionFixture};
 use super::decoder::Opcode;
 
 /// Stripped function without parameters.
@@ -567,4 +567,181 @@ fn rejects_upvalues_that_are_not_variables() {
         error.contains("upvalue 0 of the closure, pushed at ip0, is not a local or global"),
         "{error}"
     );
+}
+
+/// Instructions of the statement `t:m()` in a function whose first two
+/// strings are `t` and `m`.
+fn call_method() -> Vec<u64> {
+    vec![
+        u(Opcode::GetGlobal, 0),
+        u(Opcode::PushSelf, 1),
+        ab(Opcode::Call, 0, 0),
+    ]
+}
+
+/// Chunk of `function t.m` with the given function, followed by the
+/// instructions in `rest`.
+fn store_in_field<'a>(method: FunctionFixture<'a>, rest: Vec<u64>) -> FunctionFixture<'a> {
+    let mut instructions = vec![
+        u(Opcode::GetGlobal, 0),
+        u(Opcode::PushString, 1),
+        ab(Opcode::Closure, 0, 0),
+        ab(Opcode::SetTable, 3, 3),
+    ];
+    instructions.extend(rest);
+    instructions.push(op(Opcode::End));
+    function(3, &["t", "m", "self"], vec![method], instructions)
+}
+
+/// Function with parameters `a, b` that returns them.
+fn returns_its_parameters<'a>() -> FunctionFixture<'a> {
+    FunctionFixture {
+        num_params: 2,
+        ..function(
+            4,
+            &[],
+            vec![],
+            vec![
+                u(Opcode::GetLocal, 0),
+                u(Opcode::GetLocal, 1),
+                u(Opcode::Return, 2),
+                op(Opcode::End),
+            ],
+        )
+    }
+}
+
+fn decompile_inferring_self(main: &FunctionFixture) -> String {
+    decompile_with(&main.chunk(), true)
+        .unwrap_or_else(|error| panic!("fixture should decompile: {error}"))
+}
+
+#[test]
+fn infers_self_of_called_methods_only_when_enabled() {
+    // function t:m(b) return self, b end t:m()
+    let main = store_in_field(returns_its_parameters(), call_method());
+    assert_eq!(
+        decompile_fixture(&main),
+        "function t.m(a, b)\n    return a, b\nend\nt:m()\n"
+    );
+    assert_eq!(
+        decompile_inferring_self(&main),
+        "function t:m(a)\n    return self, a\nend\nt:m()\n"
+    );
+}
+
+#[test]
+fn infers_self_from_calls_in_other_functions() {
+    // function t:m(b) return self, b end function t() t:m() end
+    let mut main = store_in_field(
+        returns_its_parameters(),
+        vec![ab(Opcode::Closure, 1, 0), u(Opcode::SetGlobal, 0)],
+    );
+    let mut instructions = call_method();
+    instructions.push(op(Opcode::End));
+    main.protos
+        .push(function(2, &["t", "m"], vec![], instructions));
+    let source = decompile_inferring_self(&main);
+    assert!(source.starts_with("function t:m(a)\n"), "{source}");
+}
+
+#[test]
+fn does_not_infer_self_without_a_call_or_a_parameter() {
+    // function t.m(a, b) return a, b end
+    let uncalled = store_in_field(returns_its_parameters(), vec![]);
+    let source = decompile_inferring_self(&uncalled);
+    assert!(source.starts_with("function t.m(a, b)\n"), "{source}");
+
+    // function t.m() end t:m()
+    let no_params = store_in_field(
+        function(1, &[], vec![], vec![op(Opcode::End)]),
+        call_method(),
+    );
+    let source = decompile_inferring_self(&no_params);
+    assert!(source.starts_with("function t.m()\n"), "{source}");
+}
+
+#[test]
+fn does_not_infer_self_in_chunks_with_a_global_self() {
+    // function t.m(a, b) return a, b end t:m() self = 1
+    let mut rest = call_method();
+    rest.extend([s(Opcode::PushInt, 1), u(Opcode::SetGlobal, 2)]);
+    let main = store_in_field(returns_its_parameters(), rest);
+    let source = decompile_inferring_self(&main);
+    assert!(source.starts_with("function t.m(a, b)\n"), "{source}");
+}
+
+#[test]
+fn does_not_infer_self_of_a_method_that_captures_self() {
+    // function t:m() function t.m(a) return %self end end t:m()
+    //
+    // `%self` would be an error in a function with its own `self`.
+    let inner = FunctionFixture {
+        num_params: 1,
+        ..function(
+            2,
+            &[],
+            vec![],
+            vec![
+                u(Opcode::PushUpvalue, 0),
+                u(Opcode::Return, 1),
+                op(Opcode::End),
+            ],
+        )
+    };
+    let outer = FunctionFixture {
+        num_params: 1,
+        ..function(
+            4,
+            &["t", "m"],
+            vec![inner],
+            vec![
+                u(Opcode::GetGlobal, 0),
+                u(Opcode::PushString, 1),
+                u(Opcode::GetLocal, 0),
+                ab(Opcode::Closure, 0, 1),
+                ab(Opcode::SetTable, 3, 3),
+                op(Opcode::End),
+            ],
+        )
+    };
+    assert_eq!(
+        decompile_inferring_self(&store_in_field(outer, call_method())),
+        concat!(
+            "function t:m()\n",
+            "    function t.m(a)\n",
+            "        return %self\n",
+            "    end\n",
+            "end\n",
+            "t:m()\n",
+        )
+    );
+}
+
+#[test]
+fn does_not_infer_self_in_table_constructors() {
+    // t = {m = function(a, b) return a, b end} t:m()
+    let mut instructions = vec![
+        u(Opcode::CreateTable, 1),
+        u(Opcode::PushString, 1),
+        ab(Opcode::Closure, 0, 0),
+        u(Opcode::SetMap, 1),
+        u(Opcode::SetGlobal, 0),
+    ];
+    instructions.extend(call_method());
+    instructions.push(op(Opcode::End));
+    let main = function(3, &["t", "m"], vec![returns_its_parameters()], instructions);
+    let source = decompile_inferring_self(&main);
+    assert!(source.contains("m = function(a, b)\n"), "{source}");
+}
+
+#[test]
+fn debug_names_take_precedence_over_inferring_self() {
+    // function t.m(x, y) return x, y end t:m()
+    let method = FunctionFixture {
+        locals: &[("x", 0, 3), ("y", 0, 3)],
+        ..returns_its_parameters()
+    };
+    let source = decompile_inferring_self(&store_in_field(method, call_method()));
+    assert!(source.starts_with("function t.m(x, y)\n"), "{source}");
 }

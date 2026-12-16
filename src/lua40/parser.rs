@@ -49,6 +49,14 @@
 //! cannot refer to the local, so sharing a name would be valid, but hard to
 //! read. The name of the local then avoids those generated in the nested
 //! function instead.
+//!
+//! # Methods
+//!
+//! `function t:m()` and `function t.m(self)` compile to the same
+//! instructions: `body` in `lparser.c` only adds a first local named `self`.
+//! Without its debug name the parser writes the second form, with a generated
+//! name. [`Parser::infer_self`] enables a guess instead, described at
+//! [`Parser::is_inferred_method`].
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -95,6 +103,14 @@ pub struct Parser<'a> {
 
     /// Names that generated names must avoid in the whole chunk.
     reserved: Rc<HashSet<String>>,
+
+    /// Names that the chunk calls as methods, if `self` is to be inferred:
+    /// see [`method_names`]. Empty otherwise.
+    methods: Rc<HashSet<String>>,
+
+    /// Whether the first parameter is inferred to be the implicit `self` of a
+    /// method definition.
+    first_param_is_self: bool,
 
     /// Jump targets and edges of the prototype's instructions.
     cfg: Cfg<'a>,
@@ -325,6 +341,23 @@ impl<'a> Parser<'a> {
         )
     }
 
+    /// Choose whether to write functions of a stripped chunk as methods,
+    /// `function t:m()`, when the chunk calls a method of the same name. This
+    /// is off by default.
+    ///
+    /// The bytecode does not record which form the source used, so this is a
+    /// guess: it misses methods that are only called from elsewhere, and
+    /// also applies to an unrelated function that shares a method's name.
+    /// Both forms compile to the same instructions.
+    pub fn infer_self(mut self, enabled: bool) -> Self {
+        self.methods = Rc::new(if enabled {
+            method_names(self.proto)
+        } else {
+            HashSet::new()
+        });
+        self
+    }
+
     /// Create a parser for a function with the given upvalue names, created
     /// where the names in `outer` are visible locals.
     fn nested(
@@ -339,6 +372,8 @@ impl<'a> Parser<'a> {
             path,
             upvalues,
             reserved: Rc::clone(&reserved),
+            methods: Rc::default(),
+            first_param_is_self: false,
             cfg: Cfg::new(&proto.ops),
             stack: vec![],
             nodes: (0..proto.ops.len()).map(|_| Vec::new()).collect(),
@@ -416,9 +451,12 @@ impl<'a> Parser<'a> {
             })?;
         let mut params = Vec::new();
         for stack_offset in 0..num_params {
-            let name = self
-                .debug_local_name(stack_offset, Ip(0))
-                .unwrap_or_else(|| self.local_namer.next());
+            let name = if stack_offset == 0 && self.first_param_is_self {
+                "self".to_owned()
+            } else {
+                self.debug_local_name(stack_offset, Ip(0))
+                    .unwrap_or_else(|| self.local_namer.next())
+            };
             params.push(Ident::new(&name));
             self.locals.push(Local {
                 name,
@@ -1064,6 +1102,7 @@ impl<'a> Parser<'a> {
             }
         }
 
+        let first_param_is_self = self.is_inferred_method(ip, nested, &upvalues);
         let mut outer = self.local_namer.outer.clone();
         outer.extend(self.locals.iter().map(|local| local.name.clone()));
         let mut parser = Parser::nested(
@@ -1074,11 +1113,50 @@ impl<'a> Parser<'a> {
             outer,
         );
         parser.nesting = self.nesting;
+        parser.methods = Rc::clone(&self.methods);
+        parser.first_param_is_self = first_param_is_self;
         let function = parser.parse_function()?;
         let mut names = parser.local_namer.generated;
         names.extend(parser.closures.into_iter().flat_map(|inner| inner.names));
         self.closures.push(ClosureNames { ip, names });
         self.push_expr(ip, Expr::Function(Box::new(function)))
+    }
+
+    /// Check whether the function created by the `OP_CLOSURE` at `ip` is
+    /// inferred to be a method, whose first parameter is named `self`.
+    ///
+    /// Must be called when the closure's upvalues have been popped and the
+    /// closure has not been pushed yet. The function is a method if:
+    ///
+    /// - The next instruction is `OP_SETTABLE 3 3`, which stores the closure
+    ///   in the table and key now on top of the stack, and these are a
+    ///   variable and a name, as in `function t.m`.
+    /// - The chunk calls a method of that name.
+    /// - It has a parameter, and no debug names that say otherwise.
+    /// - It has no upvalue `self`, as a method created in another method can
+    ///   have. `pushupvalue` in `lparser.c` looks for `%self` in the function
+    ///   itself first, and rejects it when it finds a local there.
+    fn is_inferred_method(&self, ip: Ip, function: &Proto, upvalues: &[String]) -> bool {
+        let stored_in_field = matches!(
+            self.cfg.op(ip.offset(1)),
+            Some(Op::SetTable {
+                table_offset: 3,
+                pop_count: 3
+            })
+        );
+        let [.., table, key] = self.stack.as_slice() else {
+            return false;
+        };
+        let (Slot::Expr(Expr::Access(_)), Slot::Expr(Expr::Literal(Lit::Str(key)))) =
+            (&table.slot, &key.slot)
+        else {
+            return false;
+        };
+        stored_in_field
+            && as_lua_name(key).is_some_and(|name| self.methods.contains(name))
+            && function.num_params > 0
+            && function.locals.is_empty()
+            && !upvalues.iter().any(|name| name == "self")
     }
 
     /// `OP_POP U`: `a_u..a_1 -> -`, at the end of a block with `U` locals.
@@ -2850,8 +2928,8 @@ fn is_store(op: &Op) -> bool {
 /// `function name()` exactly as `name = function() end`. When the first
 /// parameter of a function stored in a field is named `self`, it becomes a
 /// method definition `function name:key()`, which declares that parameter
-/// implicitly. A stripped chunk never names a parameter `self`, because
-/// generated names avoid it.
+/// implicitly. Generated names avoid `self`, so in a stripped chunk only
+/// [`Parser::infer_self`] leads to a method definition.
 fn assignment(target: Var, mut rhs: Expr) -> Stmt {
     let (Expr::Function(func), Some((base, key))) = (&mut rhs, function_target(&target)) else {
         return Stmt::Assign(Box::new(Assign {
@@ -2910,6 +2988,40 @@ fn reserved_names(root: &Proto) -> HashSet<String> {
             }
         }
         names.extend(proto.locals.iter().map(|local| local.varname.clone()));
+        pending.extend(proto.constants.protos.iter());
+    }
+    names
+}
+
+/// Collect the names of the methods that the functions of a chunk call, as in
+/// `object:name()`. `OP_PUSHSELF` is emitted for nothing else.
+///
+/// The result is empty if the chunk uses a global named `self`: a parameter
+/// of that name would hide it, or make it an error for a nested function to
+/// read it.
+fn method_names(root: &Proto) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let mut pending = vec![root];
+    while let Some(proto) = pending.pop() {
+        let name_constant = |string_id: u32| {
+            usize::try_from(string_id)
+                .ok()
+                .and_then(|index| proto.constants.strings.get(index))
+                .and_then(|name| std::str::from_utf8(name).ok())
+        };
+        for op in &proto.ops {
+            match op {
+                Op::PushSelf { string_id } => {
+                    names.extend(name_constant(*string_id).map(str::to_owned));
+                }
+                Op::GetGlobal { string_id } | Op::SetGlobal { string_id }
+                    if name_constant(*string_id) == Some("self") =>
+                {
+                    return HashSet::new();
+                }
+                _ => {}
+            }
+        }
         pending.extend(proto.constants.protos.iter());
     }
     names
