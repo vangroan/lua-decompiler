@@ -9,9 +9,8 @@
 //! use the [`CORPUS`] layout. Tests that vary the header, the source name or
 //! the number constants use [`make_chunk`] and [`make_chunk_with_tables`].
 
-use super::decoder::{Opcode, ID_CHUNK, LUA_VERSION, TEST_NUMBER};
+use super::decoder::{Endian, Opcode, ID_CHUNK, LUA_VERSION, TEST_NUMBER};
 use super::Options;
-use crate::reader::Endian;
 
 // ----------------------------------------------------------------------------
 // Instructions

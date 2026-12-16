@@ -4,12 +4,11 @@
 //! writes and constructors, method calls, and the errors for bytecode that
 //! uses the operand stack in a way that no expression does.
 
-use super::decoder::Opcode;
+use super::decoder::{Endian, Opcode};
 use super::test_support::{
     ab, decompile, make_chunk, make_chunk_with_tables, make_table_chunk, op, s, u, FunctionFixture,
     Layout,
 };
-use crate::reader::Endian;
 
 #[test]
 fn parses_and_formats_arithmetic_assignments_and_returns() {

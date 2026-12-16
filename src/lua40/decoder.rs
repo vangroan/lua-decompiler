@@ -10,12 +10,10 @@
 //! |  A  | B  | Op |
 //! ```
 
-#![allow(dead_code)]
 use std::fmt::{self, Formatter};
 use std::io::{Cursor, Read};
 
 use crate::errors::{Error, Result};
-use crate::reader::{Endian, NumberType};
 
 pub(super) const LUA_VERSION: u8 = 0x40;
 pub(super) const ID_CHUNK: u8 = 27;
@@ -25,7 +23,6 @@ const SIGNATURE: &str = "Lua";
 /// can hold.
 pub(super) const TEST_NUMBER: f64 = 3.141_592_653_589_793_4E8;
 
-const U16_BYTES: usize = 2;
 const U32_BYTES: usize = 4;
 const U64_BYTES: usize = 8;
 
@@ -421,6 +418,23 @@ impl fmt::Display for Op {
     }
 }
 
+/// Byte order of the multi-byte values in a chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Endian {
+    Little,
+    Big,
+}
+
+/// Floating-point type of the number constants in a chunk, which is `Number`
+/// in the reference `llimits.h`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NumberType {
+    /// 4-byte `float`.
+    F32,
+    /// 8-byte `double`.
+    F64,
+}
+
 /// Chunk header.
 ///
 /// Describes the Lua instance and architecture that created the chunk,
@@ -441,9 +455,13 @@ struct Header {
 /// Function prototype. Its display format is a recursive instruction listing.
 #[derive(Debug)]
 pub struct Proto {
-    pub(super) code: Box<[u8]>,
     pub(super) ops: Box<[Op]>,
     pub(super) source: String,
+    /// Source line where the function starts, or 0 for the main function.
+    ///
+    /// Only tests read this so far. It is kept because it is part of the chunk
+    /// format and could be shown in the disassembly listing.
+    #[cfg_attr(not(test), allow(dead_code))]
     line_defined: i32,
     pub(super) num_params: u32,
     /// Whether the function takes `...`, which binds the extra arguments to
@@ -452,6 +470,14 @@ pub struct Proto {
     pub(super) max_stack: u32,
     pub(super) locals: Box<[Local]>,
     pub(super) constants: Constants,
+    /// Source lines of the instructions, in the encoding of `codelineinfo` in
+    /// the reference `lcode.c`: an entry is the position of the first
+    /// instruction of a line, and a negative entry before it counts the lines
+    /// without instructions that were skipped. Empty in a stripped chunk.
+    ///
+    /// Only tests read this so far. It is kept for the same reason as
+    /// `line_defined`.
+    #[cfg_attr(not(test), allow(dead_code))]
     lines: Box<[i32]>,
 }
 
@@ -882,7 +908,6 @@ impl<'a> Decoder<'a> {
         let ops = self.decode_ops(&code, path, &constants, max_stack)?;
 
         Ok(Proto {
-            code,
             ops,
             source,
             line_defined,

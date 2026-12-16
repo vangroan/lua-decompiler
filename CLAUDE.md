@@ -69,8 +69,6 @@ round trip that passes locally covers only one chunk layout.
 ## Repository map
 
 - `src/errors.rs` - shared error result type and error categories.
-- `src/reader.rs` - `Endian` and `NumberType`, used by the decoder. Its
-  `CodeReader` is an unused stub.
 - `src/lua40.rs` - Lua 4.0 module root: `decompile`, which runs the whole
   pipeline, its `Options`, and the public API re-exports.
 - `src/lua40/decoder.rs` - chunk format, decoder, opcode IR, prototypes, and the
