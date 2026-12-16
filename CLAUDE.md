@@ -75,10 +75,12 @@ round trip that passes locally covers only one chunk layout.
   pipeline, its `Options`, and the public API re-exports.
 - `src/lua40/decoder.rs` - chunk format, decoder, opcode IR, prototypes, and the
   disassembly listing.
-- `src/lua40/cfg.rs` - jump targets, incoming edges, jump threading, and
+- `src/lua40/cfg.rs` - jump targets, incoming edges, jump chains, and
   expression stack effects of one prototype.
-- `src/lua40/branch.rs` - static discovery of condition and short-circuit
-  jump clusters, reduced to boolean trees.
+- `src/lua40/branch.rs` - static reading of condition and short-circuit jump
+  clusters, reduced to boolean trees.
+- `src/lua40/structure.rs` - the rules that find where `if`, `else` and loop
+  conditions begin and end, and which jumps are a `break`.
 - `src/lua40/parser.rs` - bytecode-to-AST parser, VM-stack reconstruction,
   structured control flow, nested functions, and local naming.
 - `src/lua40/ast.rs` - syntax tree types and AST helper methods.
@@ -117,13 +119,15 @@ source formatting in the same type or method.
   closes. A value can therefore turn out to be a `local` only later, and its
   declaration is still placed at the instruction that pushed it
   (`promote_stack_locals`).
-- Conditions are found before any syntax is built. `branch::discover` scans the
-  instruction stream for a cluster of conditional jumps and reduces it to a
-  postfix `BoolTree`; the parser then parses each atom's operands and builds the
-  expression from the tree.
+- Conditions are found before any syntax is built. `structure::discover` selects
+  a cluster of conditional jumps in the instruction stream, which `branch`
+  reduces to a postfix `BoolTree`; the parser then parses each atom's operands
+  and builds the expression from the tree.
 - `luac` retargets a jump that lands on another jump ("jump threading"), so a
-  jump's literal target often is not the end of its construct. Use the `Cfg`
-  helpers (`chain_reaches`, `threaded_*`) instead of comparing targets directly.
+  jump's literal target often is not the end of its construct. Use
+  `Cfg::chain_reaches` instead of comparing targets directly, and keep every rule
+  that interprets such jumps in `structure.rs`. The parser asks it questions
+  through `Parser::structure`.
 - Each `OP_CLOSURE` gets its own nested `Parser`. Lua 4.0 upvalues (`%name`) are
   copies taken when the closure is created, not shared variables. Generated
   local names must avoid every global and debug name in the chunk and the names

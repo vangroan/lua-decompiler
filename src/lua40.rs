@@ -21,9 +21,10 @@
 //!    it, and given generated names otherwise that no global or enclosing
 //!    local uses.
 //!    Control flow is rebuilt from jump targets: `cfg` resolves and checks
-//!    them, and `branch` identifies the conditions, short-circuit
-//!    expressions and their exits, which the parser turns into `if`,
-//!    `while`, `repeat` and `for` statements.
+//!    them, `branch` identifies the conditions, short-circuit expressions
+//!    and their exits, and `structure` finds the blocks that they control,
+//!    which the parser turns into `if`, `while`, `repeat` and `for`
+//!    statements.
 //! 3. `Scribe` formats the syntax tree as Lua 4.0 source text. It refuses
 //!    to write a tree that has no valid Lua 4.0 form.
 //!
@@ -36,6 +37,7 @@ mod cfg;
 mod decoder;
 mod parser;
 mod scribe;
+mod structure;
 #[cfg(test)]
 mod test_assignment;
 #[cfg(test)]

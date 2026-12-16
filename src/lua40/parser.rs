@@ -7,9 +7,9 @@
 //! build statements. Control flow is reconstructed recursively over
 //! instruction ranges. A block is parsed from its first instruction up to
 //! its exclusive end; a conditional jump starts a cluster that
-//! [`super::branch`] identifies as an `if`/`repeat` condition or as a value,
-//! and a backward jump target starts a loop. Nested blocks are parsed with
-//! the same operand stack and must leave it as they found it.
+//! [`super::structure`] identifies as an `if`/`repeat` condition or as a
+//! value, and a backward jump target starts a loop. Nested blocks are parsed
+//! with the same operand stack and must leave it as they found it.
 //!
 //! Syntax nodes are buffered per instruction and collected into a [`Block`]
 //! when the block that contains them is complete. This lets a local
@@ -66,9 +66,10 @@ use super::ast::{
     FunctionStmt, GenericFor, Ident, IfBlock, IfClause, Index, Lit, LocalVar, Node, NumericFor,
     RepeatLoop, Stmt, Syntax, TableCons, UnaryExpr, UnaryOp, Var, WhileLoop,
 };
-use super::branch::{self, Atom, BoolNode, BoolTree, Shape, ValueTail};
+use super::branch::{Atom, BoolNode, BoolTree, Shape, ValueTail};
 use super::cfg::{Branch, Cfg, Ip, Test, MULT_RET};
 use super::decoder::{Op, Proto};
+use super::structure::{Condition, IfRanges, Scope, Structure};
 use crate::errors::{Error, Result};
 
 /// Number of positional constructor fields stored by one `OP_SETLIST`.
@@ -157,18 +158,6 @@ pub(super) struct Parser<'a> {
 struct LoopFrame {
     /// First instruction after the loop, where `break` goes.
     exit: Ip,
-}
-
-/// Statement block being parsed.
-#[derive(Debug, Clone, Copy)]
-struct Scope {
-    /// First instruction of the block.
-    start: Ip,
-    /// Instruction right after the last instruction of the block.
-    end: Ip,
-    /// Head of the `repeat` loop whose body is this block. A condition whose
-    /// false exit returns there is the loop's `until` condition.
-    until_head: Option<Ip>,
 }
 
 /// Context in which an instruction is parsed.
@@ -272,27 +261,6 @@ struct ClosureNames {
     /// Names generated for the locals of the function and of all functions
     /// nested in it.
     names: HashSet<String>,
-}
-
-/// Blocks of an `if` statement. Each range includes its start, but not its
-/// end.
-#[derive(Debug, Clone, Copy)]
-struct IfRanges {
-    then: (Ip, Ip),
-    else_: Option<(Ip, Ip)>,
-    /// Instruction after the statement.
-    end: Ip,
-}
-
-/// An `if` statement that forms the whole `else` block of another one.
-struct ElseIf {
-    /// Conditional jump that ends the first atom of the condition.
-    first: Ip,
-    /// Operand-stack depth below the condition.
-    base: u32,
-    atoms: Vec<Atom>,
-    tree: BoolTree,
-    ranges: IfRanges,
 }
 
 /// Position of a syntax node in the parser's node buffer.
@@ -2074,11 +2042,9 @@ impl<'a> Parser<'a> {
         self.parse_nested_block(start, scope, None)
     }
 
-    /// Check whether a jump to `target` leaves the innermost loop.
-    fn is_break(&self, target: Ip) -> bool {
-        self.loops
-            .last()
-            .is_some_and(|frame| self.cfg.chain_reaches(frame.exit, target))
+    /// Structured reading of the jumps inside the innermost loop.
+    fn structure(&self) -> Structure<'_> {
+        Structure::new(&self.cfg, self.loops.last().map(|frame| frame.exit))
     }
 
     /// `OP_JMP J` at statement level: `break`.
@@ -2093,7 +2059,7 @@ impl<'a> Parser<'a> {
         if !matches!(mode, Mode::Block(_)) {
             return Error::new_parser(format!("jump to ip{target} inside an expression")).into();
         }
-        if !self.is_break(target) {
+        if !self.structure().is_break(target) {
             return Error::new_parser(format!(
                 "jump to ip{target} does not belong to a structured statement"
             ))
@@ -2122,7 +2088,7 @@ impl<'a> Parser<'a> {
         let (jump, restore) = (ip.offset(1), ip.offset(2));
         match (self.cfg.branch(jump), self.cfg.op(restore)) {
             (Some(Branch::Jump { target }), Some(Op::PushNil { count }))
-                if restore < scope.end && self.is_break(target) =>
+                if restore < scope.end && self.structure().is_break(target) =>
             {
                 Some((*count, target))
             }
@@ -2168,7 +2134,7 @@ impl<'a> Parser<'a> {
                 end,
                 until_head: Some(head),
                 ..
-            }) => self.discover_until(ip, base, head, end),
+            }) => self.structure().discover_until(ip, base, head, end),
             _ => None,
         };
         let shape = match until {
@@ -2178,7 +2144,7 @@ impl<'a> Parser<'a> {
                     Mode::Block(scope) => scope.end,
                     _ => self.cfg.end(),
                 };
-                self.discover_cluster(ip, base, end)?
+                self.structure().discover_cluster(ip, base, end)?
             }
         };
         match shape {
@@ -2202,7 +2168,7 @@ impl<'a> Parser<'a> {
                 if body <= scope.end && scope.until_head == Some(exit) {
                     return self.parse_until(cond, body, scope);
                 }
-                let ranges = self.if_ranges(body, exit, scope)?;
+                let ranges = self.structure().if_ranges(body, exit, scope)?;
                 self.parse_if(ip, cond, ranges)
             }
         }
@@ -2313,7 +2279,7 @@ impl<'a> Parser<'a> {
                         tree,
                         tail,
                         end: cluster_end,
-                    }) = self.discover_cluster(ip, base, self.cfg.end())
+                    }) = self.structure().discover_cluster(ip, base, self.cfg.end())
                     {
                         if cluster_end == end {
                             return Ok(Some((atoms, tree, tail)));
@@ -2334,38 +2300,6 @@ impl<'a> Parser<'a> {
         Ok(None)
     }
 
-    /// Check whether an `else` block that starts with a `break` belongs to the
-    /// test of one of `atoms` (see [`Cfg::threaded_else`]).
-    ///
-    /// The atoms are read as a condition that holds at `body` and fails at
-    /// `exit`. When the body starts with a `break`, a jump to the `break`'s
-    /// own target can be one to the body, as that of `a` in
-    /// `if not a or b then break end`. It can also be the false exit of an
-    /// `if` whose `else` block starts with another `break`:
-    ///
-    /// ```text
-    /// if a then if b then break end A else do break end B end
-    ///     a (false to loop exit); b (false to A); JMP loop exit; A; JMP end;
-    ///     JMP loop exit; B; end:
-    /// ```
-    fn any_owns_else(
-        &self,
-        atoms: &[Atom],
-        end: Ip,
-        (body, exit): (Ip, Ip),
-        loop_exit: Option<Ip>,
-    ) -> bool {
-        atoms.iter().any(|atom| {
-            let target = atom.target;
-            let threaded_to_body = target != body && self.cfg.chain_reaches(body, target);
-            (target == exit || threaded_to_body)
-                && self
-                    .cfg
-                    .threaded_else(atom.fallthrough(), end, target, loop_exit)
-                    .is_some()
-        })
-    }
-
     /// Keep the `until` condition of a `repeat` loop, a condition in the loop
     /// body that fails back to the loop head and holds at `body`.
     fn parse_until(&mut self, cond: Expr, body: Ip, scope: Scope) -> Result<Ip> {
@@ -2378,85 +2312,6 @@ impl<'a> Parser<'a> {
         }
         self.until = Some(cond);
         Ok(body)
-    }
-
-    /// Find the blocks of the `if` statement whose condition holds when
-    /// control reaches `body` and fails when it reaches `exit`:
-    ///
-    /// ```text
-    /// if c then A end           c; A; exit:
-    /// if c then A else B end    c; A; JMP end; exit: B; end:
-    /// ```
-    ///
-    /// Jumps to an `OP_JMP` are threaded to that jump's target, so `exit` or
-    /// `end` may lie past the enclosing block, or before it in a loop; they
-    /// are then resolved through the jump that closes the enclosing block.
-    fn if_ranges(&self, body: Ip, exit: Ip, scope: Scope) -> Result<IfRanges> {
-        if body > scope.end {
-            return Error::new_parser(format!(
-                "condition runs past the end of its block at ip{}",
-                scope.end
-            ))
-            .into();
-        }
-
-        // A `repeat` body is followed by the `until` condition, which ends at
-        // `scope.end`. No statement of the body can end there, so a jump to
-        // that point leaves the loop: it belongs to a `break`.
-        let end = match scope.until_head {
-            Some(_) => Ip(scope.end.0.saturating_sub(1)),
-            None => scope.end,
-        };
-        let loop_exit = self.loops.last().map(|frame| frame.exit);
-        let exit = self
-            .cfg
-            .threaded_else(body, end, exit, loop_exit)
-            .or_else(|| self.cfg.contested_else(body, end, exit, loop_exit))
-            .unwrap_or(exit);
-        let Some(exit) = self.cfg.threaded_if_end(body, end, exit, loop_exit) else {
-            return if exit < body {
-                Error::new_parser(format!(
-                    "backward conditional branch to ip{exit} does not close an enclosing loop"
-                ))
-            } else {
-                Error::new_parser(format!(
-                    "conditional branch to ip{exit} leaves the enclosing block ending at ip{end}"
-                ))
-            }
-            .into();
-        };
-        // The instruction before the false exit may be the jump that skips
-        // the `else` block.
-        let escape = exit
-            .0
-            .checked_sub(1)
-            .map(Ip)
-            .filter(|&jump| jump >= body)
-            .and_then(|jump| match self.cfg.branch(jump) {
-                Some(Branch::Jump { target }) => Some((jump, target)),
-                _ => None,
-            });
-        let (then_end, else_range, end) = match escape {
-            Some((jump, target)) if exit <= target && target <= end => {
-                let else_end = self
-                    .cfg
-                    .threaded_if_end(exit, end, target, loop_exit)
-                    .unwrap_or(target);
-                (jump, Some((exit, else_end)), else_end)
-            }
-            Some((jump, target)) if !self.is_break(target) => {
-                match self.cfg.threaded_end(exit, end, target) {
-                    Some(else_end) => (jump, Some((exit, else_end)), else_end),
-                    None => (exit, None, exit),
-                }
-            }
-            _ => (exit, None, exit),
-        };
-        Ok(IfRanges {
-            then: (body, then_end),
-            else_: else_range,
-            end,
-        })
     }
 
     /// Parse the blocks of an `if` statement whose condition `cond` has been
@@ -2476,7 +2331,7 @@ impl<'a> Parser<'a> {
             let Some((start, else_end)) = ranges.else_ else {
                 break None;
             };
-            let Some(elseif) = self.find_elseif(start, else_end)? else {
+            let Some(elseif) = self.structure().find_elseif(start, else_end, self.depth()?) else {
                 break Some(self.parse_branch(start, else_end)?);
             };
             self.parse_expression(start, elseif.first)?;
@@ -2489,61 +2344,6 @@ impl<'a> Parser<'a> {
             Node::Stmt(Stmt::If(Box::new(IfBlock { clauses, else_ }))),
         )?;
         Ok(if_end)
-    }
-
-    /// Find the `if` statement that forms the whole `else` block in
-    /// `[start, end)`, if there is one.
-    ///
-    /// This only looks at the instructions. When the block is anything else,
-    /// or is malformed, the caller parses it as an ordinary block.
-    fn find_elseif(&self, start: Ip, end: Ip) -> Result<Option<ElseIf>> {
-        // A loop that starts here may begin with a condition too.
-        let starts_loop = self.cfg.while_back_jump(start, end).is_some()
-            || self.cfg.repeat_back_jumps(start, end).next().is_some();
-        let base = self.depth()?;
-        let Some(first) =
-            branch::first_atom(&self.cfg, start, base).filter(|&first| !starts_loop && first < end)
-        else {
-            return Ok(None);
-        };
-        let Ok(Shape::Statement {
-            atoms,
-            tree,
-            body,
-            exit,
-        }) = self.discover_cluster(first, base, end)
-        else {
-            return Ok(None);
-        };
-        let scope = Scope {
-            start,
-            end,
-            until_head: None,
-        };
-        Ok(self
-            .if_ranges(body, exit, scope)
-            .ok()
-            .filter(|ranges| ranges.end == end)
-            .map(|ranges| ElseIf {
-                first,
-                base,
-                atoms,
-                tree,
-                ranges,
-            }))
-    }
-
-    /// Discover the cluster whose first jump is `first`, in a block that ends
-    /// at `end`.
-    fn discover_cluster(&self, first: Ip, base: u32, end: Ip) -> Result<Shape> {
-        let loop_exit = self.loops.last().map(|frame| frame.exit);
-        // The tests of nested `if`s may read as one condition. An `else`
-        // block that belongs to a test before the last one shows that another
-        // `if` starts after that test.
-        branch::discover(&self.cfg, first, base, |atoms, body, exit| {
-            let earlier = atoms.split_last().map_or(atoms, |(_, earlier)| earlier);
-            !self.any_owns_else(earlier, end, (body, exit), loop_exit)
-        })
     }
 
     /// Parse the loop starting at `head`, if `head` is the target of a
@@ -2581,7 +2381,7 @@ impl<'a> Parser<'a> {
             let until = (head.0..end.0)
                 .map(Ip)
                 .filter(|&ip| matches!(self.cfg.branch(ip), Some(Branch::Cond { .. })))
-                .find_map(|first| self.discover_until(first, base, head, end));
+                .find_map(|first| self.structure().discover_until(first, base, head, end));
             let until_start = match &until {
                 Some(Shape::Statement { atoms, .. }) => atoms.first().map(|atom| atom.jump),
                 _ => None,
@@ -2593,14 +2393,6 @@ impl<'a> Parser<'a> {
                 .max();
         }
         self.parse_outermost_loop(head, while_back, repeat_back)
-    }
-
-    /// Discover the `until` condition of the `repeat` loop in `[head, end)`,
-    /// if the condition starting with the jump at `first` is one.
-    fn discover_until(&self, first: Ip, base: u32, head: Ip, end: Ip) -> Option<Shape> {
-        branch::discover_condition(&self.cfg, first, base, |_, body, exit| {
-            body == end && exit == head
-        })
     }
 
     /// Parse the loop at `head` that closes last, given the last backward
@@ -2633,25 +2425,9 @@ impl<'a> Parser<'a> {
         self.promote_pending_locals(head)?;
         let base = self.depth()?;
         let exit = back.offset(1);
-        let condition = branch::first_atom(&self.cfg, head, base)
-            .filter(|&jump| jump < back)
-            .and_then(|jump| {
-                branch::discover_condition(&self.cfg, jump, base, |atoms, body, false_exit| {
-                    // A test that has an `else` block belongs to an `if` at
-                    // the start of the body.
-                    body <= back
-                        && self.cfg.chain_reaches(exit, false_exit)
-                        && !self.any_owns_else(atoms, back, (body, false_exit), Some(exit))
-                })
-            })
-            .and_then(|shape| match shape {
-                Shape::Statement {
-                    atoms, tree, body, ..
-                } => Some((atoms, tree, body)),
-                Shape::Value { .. } => None,
-            });
+        let condition = self.structure().while_condition(head, back, base);
         let (cond, body_start, skip_loop_head) = match condition {
-            Some((atoms, tree, body)) => {
+            Some(Condition { atoms, tree, body }) => {
                 let first = atoms
                     .first()
                     .map(|atom| atom.jump)
@@ -2706,37 +2482,6 @@ impl<'a> Parser<'a> {
             Node::Stmt(Stmt::Repeat(Box::new(RepeatLoop { body, cond }))),
         )?;
         Ok(exit)
-    }
-
-    /// Check a `for` loop's shape and return the position of its loop
-    /// instruction, the one that jumps back to the first body instruction.
-    ///
-    /// The prepare instruction at `prep` jumps to `target`, the exit right
-    /// after the loop instruction. When the exit is an `OP_JMP`, such as the
-    /// end of a `while` body or the jump over an `else` block, the compiler
-    /// threads the prepare jump to that jump's own destination.
-    fn check_for_shape(&self, prep: Ip, target: Ip, scope: Scope) -> Result<Ip> {
-        let body = prep.offset(1);
-        self.cfg
-            .incoming(body)
-            .iter()
-            .copied()
-            .find(|&back| {
-                back > prep
-                    && back < scope.end
-                    && matches!(
-                        (self.cfg.branch(prep), self.cfg.branch(back)),
-                        (Some(Branch::ForPrep { .. }), Some(Branch::ForLoop { .. }))
-                            | (Some(Branch::LForPrep { .. }), Some(Branch::LForLoop { .. }))
-                    )
-                    && self.cfg.chain_reaches(back.offset(1), target)
-            })
-            .ok_or_else(|| {
-                Error::new_parser(format!(
-                    "loop preparation jumps to ip{target}, which does not follow a matching \
-                     loop instruction in the enclosing block"
-                ))
-            })
     }
 
     /// Bind the control locals of a `for` loop starting at `body`.
@@ -2798,7 +2543,7 @@ impl<'a> Parser<'a> {
         let Mode::Block(scope) = mode else {
             return Error::new_parser("for loop inside an expression").into();
         };
-        let back = self.check_for_shape(ip, target, scope)?;
+        let back = self.structure().for_loop_back(ip, target, scope)?;
         let exit = back.offset(1);
         let mut values = self.pop_exprs(3)?.into_iter();
         let (Some(start), Some(limit), Some(step)) = (values.next(), values.next(), values.next())
@@ -2841,7 +2586,7 @@ impl<'a> Parser<'a> {
         let Mode::Block(scope) = mode else {
             return Error::new_parser("for loop inside an expression").into();
         };
-        let back = self.check_for_shape(ip, target, scope)?;
+        let back = self.structure().for_loop_back(ip, target, scope)?;
         let exit = back.offset(1);
         let table = self.pop_expr()?;
         self.promote_pending_locals(ip)?;

@@ -19,14 +19,15 @@
 //!   then the value of the last operand.
 //!
 //! Discovery works on the instruction stream alone, before the parser builds
-//! any syntax. It finds the atoms, determines the context, and reduces the
+//! any syntax. This module finds the atoms ([`atom_chain`]) and reads them in
+//! either context ([`statement_shape`], [`value_shape`]), which reduces the
 //! jump graph to a [`BoolTree`] of `and`, `or` and `not` by repeatedly merging
 //! adjacent nodes. Each merge preserves the control flow exactly, so the tree
-//! evaluates to the same exits as the bytecode.
+//! evaluates to the same exits as the bytecode. Which atoms and which context
+//! fit the surrounding statements is decided in [`super::structure`].
 
 use super::cfg::{expression_effect, Branch, Cfg, Ip, Test};
 use super::decoder::Op;
-use crate::errors::{Error, Result};
 
 /// Longest atom chain considered for one cluster.
 ///
@@ -139,71 +140,6 @@ pub(super) enum Shape {
     },
 }
 
-/// Discover the cluster whose first conditional jump is `first`.
-///
-/// `base` is the absolute operand-stack depth below the first atom's
-/// operands, which every atom returns to. A statement condition must satisfy
-/// `fits`, which is given its atoms, true exit and false exit.
-pub(super) fn discover(
-    cfg: &Cfg,
-    first: Ip,
-    base: u32,
-    fits: impl Fn(&[Atom], Ip, Ip) -> bool,
-) -> Result<Shape> {
-    let atoms = atom_chain(cfg, first, base)
-        .ok_or_else(|| Error::new_parser(format!("ip{first} is not a conditional jump")))?;
-    for count in (1..=atoms.len()).rev() {
-        if let Some(shape) = value_shape(cfg, &atoms[..count], base) {
-            return Ok(shape);
-        }
-    }
-    if let Some(shape) = condition_shape(cfg, &atoms, fits) {
-        return Ok(shape);
-    }
-    let targets: Vec<String> = atoms
-        .iter()
-        .map(|atom| format!("ip{}->ip{}", atom.jump, atom.target))
-        .collect();
-    Error::new_parser(format!(
-        "conditional jumps [{}] do not form a structured condition",
-        targets.join(", ")
-    ))
-    .into()
-}
-
-/// Discover the longest statement condition whose first conditional jump is
-/// `first` and whose atoms, true exit and false exit satisfy `fits`.
-///
-/// The start of a loop body may continue its condition: the jumps of
-/// `while a do if b then break end end` also read as one condition. A loop
-/// knows where its condition must exit, which selects the right reading.
-pub(super) fn discover_condition(
-    cfg: &Cfg,
-    first: Ip,
-    base: u32,
-    fits: impl Fn(&[Atom], Ip, Ip) -> bool,
-) -> Option<Shape> {
-    condition_shape(cfg, &atom_chain(cfg, first, base)?, fits)
-}
-
-/// Find the longest prefix of `atoms` that is a statement condition and whose
-/// atoms, true exit and false exit satisfy `fits`.
-fn condition_shape(
-    cfg: &Cfg,
-    atoms: &[Atom],
-    fits: impl Fn(&[Atom], Ip, Ip) -> bool,
-) -> Option<Shape> {
-    (1..=atoms.len()).rev().find_map(|count| {
-        let atoms = &atoms[..count];
-        [statement_shape(atoms), threaded_statement_shape(cfg, atoms)]
-            .into_iter()
-            .flatten()
-            .find(
-                |shape| matches!(shape, Shape::Statement { body, exit, .. } if fits(atoms, *body, *exit)),
-            )
-    })
-}
-
 /// Find the conditional jump ending the first atom of a condition starting
 /// at `start`, if the code there is a condition at depth `base`.
 pub(super) fn first_atom(cfg: &Cfg, start: Ip, base: u32) -> Option<Ip> {
@@ -219,7 +155,7 @@ pub(super) fn first_atom(cfg: &Cfg, start: Ip, base: u32) -> Option<Ip> {
 /// atom: pure operand code at depth `base`, reached only from atoms already
 /// in the chain. The chain may be longer than the cluster; callers try its
 /// prefixes.
-fn atom_chain(cfg: &Cfg, first: Ip, base: u32) -> Option<Vec<Atom>> {
+pub(super) fn atom_chain(cfg: &Cfg, first: Ip, base: u32) -> Option<Vec<Atom>> {
     let mut atoms = vec![atom_at(cfg, first)?];
     while atoms.len() < MAX_ATOMS {
         let next = atoms.last()?.fallthrough();
@@ -388,7 +324,7 @@ fn atom_node(index: usize, atom: &Atom, entry: Option<Ip>, target: Label, next: 
 }
 
 /// Interpret `atoms` as the condition of a statement.
-fn statement_shape(atoms: &[Atom]) -> Option<Shape> {
+pub(super) fn statement_shape(atoms: &[Atom]) -> Option<Shape> {
     if atoms.iter().any(|atom| atom.test.keeps_value()) {
         return None;
     }
@@ -429,28 +365,8 @@ fn statement_shape(atoms: &[Atom]) -> Option<Shape> {
     })
 }
 
-/// Interpret `atoms` as the condition of a statement whose body starts with
-/// an `OP_JMP`, as in `if a or b then break end`.
-///
-/// The jump of `a` to the body is then threaded to the destination of that
-/// `OP_JMP`. It is resolved back to the body here.
-fn threaded_statement_shape(cfg: &Cfg, atoms: &[Atom]) -> Option<Shape> {
-    let body = atoms.last()?.fallthrough();
-    if !matches!(cfg.branch(body), Some(Branch::Jump { .. })) {
-        return None;
-    }
-    let mut resolved = atoms.to_vec();
-    for atom in &mut resolved {
-        if cfg.chain_reaches(body, atom.target) {
-            atom.target = body;
-        }
-    }
-    statement_shape(&resolved)
-        .filter(|shape| matches!(shape, Shape::Statement { body, exit, .. } if body != exit))
-}
-
 /// Interpret `atoms` as the leading atoms of a value cluster.
-fn value_shape(cfg: &Cfg, atoms: &[Atom], base: u32) -> Option<Shape> {
+pub(super) fn value_shape(cfg: &Cfg, atoms: &[Atom], base: u32) -> Option<Shape> {
     let next = atoms.last()?.fallthrough();
     // All value-keeping jumps go to the final position.
     let mut kept_targets = atoms
