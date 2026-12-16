@@ -173,6 +173,132 @@ fn generated_names_avoid_globals_and_enclosing_locals() {
     );
 }
 
+/// Stripped `function(y) return y end`.
+fn identity<'a>() -> FunctionFixture<'a> {
+    FunctionFixture {
+        num_params: 1,
+        ..function(
+            2,
+            &[],
+            vec![],
+            vec![
+                u(Opcode::GetLocal, 0),
+                u(Opcode::Return, 1),
+                op(Opcode::End),
+            ],
+        )
+    }
+}
+
+#[test]
+fn late_local_names_avoid_those_of_nested_functions() {
+    // local x = 1 function f(y) return y end g(x)
+    //
+    // Only the read at ip4 shows that the value pushed at ip0 is a local.
+    // The parameter of `f` is named `a` by then.
+    let main = function(
+        3,
+        &["f", "g"],
+        vec![identity()],
+        vec![
+            s(Opcode::PushInt, 1),
+            ab(Opcode::Closure, 0, 0),
+            u(Opcode::SetGlobal, 0),
+            u(Opcode::GetGlobal, 1),
+            u(Opcode::GetLocal, 0),
+            ab(Opcode::Call, 1, 0),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        decompile_fixture(&main),
+        concat!(
+            "local b = 1\n",
+            "function f(a)\n",
+            "    return a\n",
+            "end\n",
+            "g(b)\n",
+        )
+    );
+}
+
+#[test]
+fn late_local_names_avoid_those_of_deeper_functions() {
+    // local x = 1 function f(y) h = function(z) return z end end
+    //
+    // The parameter of `f` is `a`, which its nested function avoids with
+    // `b`, so the main chunk's local must avoid both. It is found only at
+    // the end of the chunk.
+    let main = function(
+        2,
+        &["f"],
+        vec![FunctionFixture {
+            num_params: 1,
+            ..function(
+                2,
+                &["h"],
+                vec![identity()],
+                vec![
+                    ab(Opcode::Closure, 0, 0),
+                    u(Opcode::SetGlobal, 0),
+                    op(Opcode::End),
+                ],
+            )
+        }],
+        vec![
+            s(Opcode::PushInt, 1),
+            ab(Opcode::Closure, 0, 0),
+            u(Opcode::SetGlobal, 0),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        decompile_fixture(&main),
+        concat!(
+            "local c = 1\n",
+            "function f(a)\n",
+            "    function h(b)\n",
+            "        return b\n",
+            "    end\n",
+            "end\n",
+        )
+    );
+}
+
+#[test]
+fn names_outside_the_scope_of_a_late_local_do_not_affect_it() {
+    // g(1, function(y) return y end)
+    // local f = function(y) return y end
+    //
+    // The first function is created before the local exists, and the second
+    // is its initializer, where it is not visible. The pending argument `1`
+    // is not a local, so it does not affect the first function's names.
+    let main = function(
+        3,
+        &["g"],
+        vec![identity(), identity()],
+        vec![
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::PushInt, 1),
+            ab(Opcode::Closure, 0, 0),
+            ab(Opcode::Call, 0, 0),
+            ab(Opcode::Closure, 1, 0),
+            op(Opcode::End),
+        ],
+    );
+    assert_eq!(
+        decompile_fixture(&main),
+        concat!(
+            "g(1, function(a)\n",
+            "    return a\n",
+            "end)\n",
+            "local a = function(a)\n",
+            "    return a\n",
+            "end\n",
+        )
+    );
+}
+
 #[test]
 fn writes_methods_and_varargs_with_debug_names() {
     // function t:m(a, ...) local n = arg.n return self[a], n end

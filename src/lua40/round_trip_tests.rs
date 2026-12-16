@@ -35,7 +35,7 @@ const MISMATCHES_SHOWN: usize = 10;
 /// Lua sources whose compiled main chunks must survive a round trip.
 ///
 /// They cover each construct the decompiler reconstructs.
-const FIXTURES: [&str; 57] = [
+const FIXTURES: [&str; 58] = [
     // Statements and expressions.
     "x = 1 y = -2.5 z = \"text\\n\" w = nil",
     "x = (a + 1) * b / c ^ 2 - -d",
@@ -91,6 +91,7 @@ const FIXTURES: [&str; 57] = [
     // Upvalues, and generated names that must not capture globals.
     "local x = 1 function f(a) return %x + %y + a end",
     "local a = 1 function f(b) local c = b return %a + c + d end e = a",
+    "local x = 1 function f(y) return y end g(x)",
     // Calls that keep all of their results.
     "f(a, g(b)) x = h(g()) o:m(g(), k(1, l())) if f(g()) then h() end",
     "function r(x) return x, g(x) end function s(...) return h(unpack(arg)) end",

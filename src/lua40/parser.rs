@@ -43,6 +43,12 @@
 //! Generated names therefore avoid every global name and every debug name of
 //! the chunk, and the names visible in the enclosing functions. Within one
 //! function they are never reused, so each refers to one stack slot only.
+//!
+//! A value on the operand stack may turn out to be a local only after a
+//! nested function in its scope has been parsed and named. That function
+//! cannot refer to the local, so sharing a name would be valid, but hard to
+//! read. The name of the local then avoids those generated in the nested
+//! function instead.
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -117,6 +123,10 @@ pub struct Parser<'a> {
 
     /// namer for local variables.
     local_namer: Namer,
+
+    /// Names generated in the nested functions parsed so far, in ascending
+    /// order of the instructions that create them.
+    closures: Vec<ClosureNames>,
 
     /// Nesting level of the code being parsed, counted from the main chunk.
     nesting: usize,
@@ -235,6 +245,15 @@ struct Local {
     declared: Option<NodePosition>,
 }
 
+/// Names generated in a nested function.
+struct ClosureNames {
+    /// The `OP_CLOSURE` that creates the function.
+    ip: Ip,
+    /// Names generated for the locals of the function and of all functions
+    /// nested in it.
+    names: HashSet<String>,
+}
+
 /// Blocks of an `if` statement. Each range includes its start, but not its
 /// end.
 #[derive(Debug, Clone, Copy)]
@@ -278,6 +297,8 @@ struct Namer {
     /// Names of the locals visible in the enclosing functions where the
     /// function is created.
     outer: HashSet<String>,
+    /// Names generated so far.
+    generated: HashSet<String>,
 }
 
 // ============================================================================
@@ -326,6 +347,7 @@ impl<'a> Parser<'a> {
             local_end: 0,
             locals: vec![],
             local_namer: Namer::new(&ASCII_CHARS, reserved, outer),
+            closures: vec![],
             nesting: 0,
         }
     }
@@ -812,11 +834,22 @@ impl<'a> Parser<'a> {
 
     /// Make the slot at the end of the active locals a new local, named at
     /// `ip` and declared by the statement at `declared`, and return its name.
+    ///
+    /// The closures created after `declared` are in the scope of the local.
+    /// A generated name avoids the names generated in them, which were chosen
+    /// before the local was known. A closure at `declared` itself is the
+    /// local's own initializer, where the local is not visible yet.
     fn bind_next_local(&mut self, ip: Ip, declared: NodePosition) -> Result<String> {
         let stack_offset = self.local_end;
-        let name = self
-            .debug_local_name(stack_offset, ip)
-            .unwrap_or_else(|| self.local_namer.next());
+        let name = self.debug_local_name(stack_offset, ip).unwrap_or_else(|| {
+            self.local_namer.next_avoiding(|name| {
+                self.closures
+                    .iter()
+                    .rev()
+                    .take_while(|closure| closure.ip > declared.ip)
+                    .any(|closure| closure.names.contains(name))
+            })
+        });
         self.local_end = self
             .local_end
             .checked_add(1)
@@ -995,7 +1028,9 @@ impl<'a> Parser<'a> {
     /// in `lparser.c` pushes each with `OP_GETLOCAL` or `OP_GETGLOBAL`, so
     /// each must be a variable read; its name is the upvalue's name. The
     /// nested function is parsed here, where the names of its enclosing
-    /// locals are known.
+    /// locals are known. Values still pending on the operand stack may become
+    /// locals later, so the names generated in the function are kept for
+    /// [`Self::bind_next_local`] to avoid.
     fn parse_closure(&mut self, ip: Ip, prototype_id: u32, upvalue_count: u32) -> Result<()> {
         let proto: &'a Proto = self.proto;
         let nested = usize::try_from(prototype_id)
@@ -1040,6 +1075,9 @@ impl<'a> Parser<'a> {
         );
         parser.nesting = self.nesting;
         let function = parser.parse_function()?;
+        let mut names = parser.local_namer.generated;
+        names.extend(parser.closures.into_iter().flat_map(|inner| inner.names));
+        self.closures.push(ClosureNames { ip, names });
         self.push_expr(ip, Expr::Function(Box::new(function)))
     }
 
@@ -2884,14 +2922,26 @@ impl Namer {
             count: 0,
             reserved,
             outer,
+            generated: HashSet::new(),
         }
     }
 
     /// Generate the next name that is a valid Lua name and not reserved.
     fn next(&mut self) -> String {
+        self.next_avoiding(|_| false)
+    }
+
+    /// Generate the next name as [`Self::next`] does, skipping the names for
+    /// which `avoid` is true. Skipped names are not generated later either.
+    fn next_avoiding(&mut self, avoid: impl Fn(&str) -> bool) -> String {
         loop {
             let name = self.next_candidate();
-            if is_lua_name(&name) && !self.reserved.contains(&name) && !self.outer.contains(&name) {
+            if is_lua_name(&name)
+                && !self.reserved.contains(&name)
+                && !self.outer.contains(&name)
+                && !avoid(&name)
+            {
+                self.generated.insert(name.clone());
                 return name;
             }
         }
