@@ -28,7 +28,10 @@ pub(super) const TEST_NUMBER: f64 = 3.141_592_653_589_793_4E8;
 const U16_BYTES: usize = 2;
 const U32_BYTES: usize = 4;
 const U64_BYTES: usize = 8;
-const MAX_PROTO_DEPTH: usize = 256;
+
+/// Default of [`Options::max_proto_depth`](super::Options::max_proto_depth),
+/// which also applies to a [`Decoder`] that is used on its own.
+pub(super) const DEFAULT_MAX_PROTO_DEPTH: usize = 256;
 
 /// As per `lopcode.h`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -491,6 +494,8 @@ pub struct Decoder<'a> {
     code: &'a [u8],
     cursor: Cursor<&'a [u8]>,
     header: Header,
+    /// Deepest nesting of prototypes that is read; the main one is at depth 0.
+    max_proto_depth: usize,
 }
 
 // ============================================================================
@@ -698,7 +703,15 @@ impl<'a> Decoder<'a> {
             code,
             cursor: Cursor::new(code),
             header: Header::default(),
+            max_proto_depth: DEFAULT_MAX_PROTO_DEPTH,
         }
+    }
+
+    /// Set the deepest nesting of prototypes that is read: see
+    /// [`Options::max_proto_depth`](super::Options::max_proto_depth).
+    pub(super) fn max_proto_depth(mut self, limit: usize) -> Self {
+        self.max_proto_depth = limit;
+        self
     }
 
     pub fn decode(&mut self) -> Result<Proto> {
@@ -818,9 +831,10 @@ impl<'a> Decoder<'a> {
     }
 
     fn read_function(&mut self, path: &str, depth: usize) -> Result<Proto> {
-        if depth > MAX_PROTO_DEPTH {
+        if depth > self.max_proto_depth {
             return Error::new_decoder(format!(
-                "{path} prototype nesting exceeds {MAX_PROTO_DEPTH}"
+                "{path} prototype nesting exceeds {}",
+                self.max_proto_depth
             ))
             .into();
         }
@@ -1446,7 +1460,7 @@ impl fmt::Display for Proto {
 
 #[cfg(test)]
 mod tests {
-    use super::{Decoder, Endian, NumberType, Op, Opcode, Proto, MAX_PROTO_DEPTH};
+    use super::{Decoder, Endian, NumberType, Op, Opcode, Proto, DEFAULT_MAX_PROTO_DEPTH};
     use crate::lua40::test_support::{
         ab, make_chunk, make_chunk_with_tables, make_function, op, s, u, Layout,
     };
@@ -1941,7 +1955,7 @@ mod tests {
     fn rejects_excessive_prototype_nesting() {
         let mut decoder = Decoder::new(&[]);
         let error = decoder
-            .read_function("main", MAX_PROTO_DEPTH + 1)
+            .read_function("main", DEFAULT_MAX_PROTO_DEPTH + 1)
             .expect_err("excessive nesting must fail");
 
         assert!(error.to_string().contains("prototype nesting exceeds"));

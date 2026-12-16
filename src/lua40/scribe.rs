@@ -206,7 +206,7 @@ fn push_binary_operands<'a>(pieces: &mut Vec<Piece<'a>>, bin_expr: &'a BinExpr) 
     pieces.extend([Piece::Text(op), Piece::Expr(&bin_expr.rhs)]);
 }
 
-pub struct Scribe {
+pub(super) struct Scribe {
     level: u32,
 }
 

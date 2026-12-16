@@ -78,19 +78,20 @@ use crate::errors::{Error, Result};
 /// stores its values starting at index `A * LFIELDS_PER_FLUSH + 1`.
 const LFIELDS_PER_FLUSH: u32 = 62;
 
-/// Deepest nesting of blocks, functions and conditions inside expressions
-/// that is parsed.
+/// Default of [`Options::max_nesting`](super::Options::max_nesting), the
+/// deepest nesting of blocks, functions and conditions inside expressions that
+/// is parsed.
 ///
 /// The parser calls itself for each level, so without a limit a chunk could
 /// overflow the call stack. Lua 4.0 has no such limit, but no readable
 /// source comes close to this one, which Lua 5 also uses. Chains that are
 /// long rather than nested, such as `elseif` clauses and `a + b + c`, do not
 /// count.
-const MAX_NESTING: usize = 200;
+pub(super) const DEFAULT_MAX_NESTING: usize = 200;
 
 const ASCII_CHARS: [u8; 26] = *b"abcdefghijklmnopqrstuvwxyz";
 
-pub struct Parser<'a> {
+pub(super) struct Parser<'a> {
     proto: &'a Proto,
 
     /// Location of the prototype in the chunk for error messages, such as
@@ -146,6 +147,9 @@ pub struct Parser<'a> {
 
     /// Nesting level of the code being parsed, counted from the main chunk.
     nesting: usize,
+
+    /// Limit of `nesting`, shared with the parsers of nested functions.
+    max_nesting: usize,
 }
 
 /// Loop enclosing the code being parsed.
@@ -358,6 +362,13 @@ impl<'a> Parser<'a> {
         self
     }
 
+    /// Set the deepest nesting that is parsed: see
+    /// [`Options::max_nesting`](super::Options::max_nesting).
+    pub fn max_nesting(mut self, limit: usize) -> Self {
+        self.max_nesting = limit;
+        self
+    }
+
     /// Create a parser for a function with the given upvalue names, created
     /// where the names in `outer` are visible locals.
     fn nested(
@@ -384,6 +395,7 @@ impl<'a> Parser<'a> {
             local_namer: Namer::new(&ASCII_CHARS, reserved, outer),
             closures: vec![],
             nesting: 0,
+            max_nesting: DEFAULT_MAX_NESTING,
         }
     }
 
@@ -397,7 +409,6 @@ impl<'a> Parser<'a> {
             root: body,
             params,
             is_vararg,
-            debug: (),
         })
     }
 
@@ -502,15 +513,16 @@ impl<'a> Parser<'a> {
     }
 
     /// Run `parse` one nesting level deeper, or fail at `start` if that
-    /// exceeds [`MAX_NESTING`].
+    /// exceeds `max_nesting`.
     fn with_nesting(
         &mut self,
         start: Ip,
         parse: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
-        if self.nesting >= MAX_NESTING {
+        if self.nesting >= self.max_nesting {
             return Error::new_parser(format!(
-                "code is nested more than {MAX_NESTING} levels deep"
+                "code is nested more than {} levels deep",
+                self.max_nesting
             ))
             .at(self.location(start))
             .into();
@@ -1113,6 +1125,7 @@ impl<'a> Parser<'a> {
             outer,
         );
         parser.nesting = self.nesting;
+        parser.max_nesting = self.max_nesting;
         parser.methods = Rc::clone(&self.methods);
         parser.first_param_is_self = first_param_is_self;
         let function = parser.parse_function()?;
@@ -2238,7 +2251,7 @@ impl<'a> Parser<'a> {
     ///
     /// The trailing value of `a and b and c` is the cluster `b and c`, and so
     /// on. Clusters that end a trailing value are parsed in a loop, so that
-    /// the length of such a chain is not limited by [`MAX_NESTING`].
+    /// the length of such a chain is not limited by `max_nesting`.
     fn parse_value_cluster(
         &mut self,
         mut atoms: Vec<Atom>,
@@ -2451,7 +2464,7 @@ impl<'a> Parser<'a> {
     ///
     /// `elseif` is an `if` that forms the whole `else` block. Its clauses are
     /// parsed in a loop, so that the length of the chain is not limited by
-    /// [`MAX_NESTING`].
+    /// `max_nesting`.
     fn parse_if(&mut self, at: Ip, cond: Expr, ranges: IfRanges) -> Result<Ip> {
         let if_end = ranges.end;
         let mut clauses = Vec::new();

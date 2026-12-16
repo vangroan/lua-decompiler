@@ -36,16 +36,19 @@ pub fn as_lua_name(bytes: &[u8]) -> Option<&str> {
 
 /// Abstract syntax tree of one decompiled function.
 ///
-/// For the main chunk, `params` is empty and `is_vararg` is false.
+/// For the main chunk, `params` is empty and `is_vararg` is false. Only the
+/// round-trip tests read them, because they also parse nested functions on
+/// their own.
 #[derive(Debug)]
-pub struct Syntax {
+pub(super) struct Syntax {
     pub root: Block,
     /// Names of the fixed parameters, in order.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub params: Vec<Ident>,
     /// Whether the function takes `...`; the extra arguments are then in
     /// the implicit local `arg`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub is_vararg: bool,
-    pub debug: (),
 }
 
 /// Block of statements.
@@ -373,21 +376,6 @@ pub enum Field {
 // ============================================================================
 // Functions
 // ============================================================================
-
-impl Node {
-    /// Check whether the node is a local variable declaration statement.
-    #[inline(always)]
-    pub fn is_local_var(&self) -> bool {
-        matches!(self, Node::Stmt(Stmt::LocalVar(_)))
-    }
-
-    pub fn into_expr(self) -> Option<Expr> {
-        match self {
-            Node::Expr(expr) => Some(expr),
-            _ => None,
-        }
-    }
-}
 
 impl Ident {
     pub fn new(text: impl ToString) -> Self {
