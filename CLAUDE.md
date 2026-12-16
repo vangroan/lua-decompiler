@@ -55,11 +55,10 @@ target/release/luac40 -s -o recompiled.out decompiled.lua
 cargo run --bin luad -- --disassemble recompiled.out
 ```
 
-The corpus scanner needs Python 3.12 or newer:
+To see which opcodes the game scripts use, and how often:
 
 ```powershell
-python scripts/corpus_baseline.py               # opcode use and failures over data/aquanox
-python -m unittest discover -s scripts          # its tests
+cargo run -p opcodes -- data/aquanox
 ```
 
 CI (`.github/workflows/ci.yml`) checks formatting and Clippy, and runs the tests
@@ -87,10 +86,12 @@ round trip that passes locally covers only one chunk layout.
 - `src/lua40/test_support.rs` - instruction encoders, chunk builders, and
   `decompile` helpers shared by the test modules.
 - `src/bin/luad.rs` - `luad` command-line entry point, tested by `tests/cli.rs`.
-- `scripts/` - Python scanner that reports opcode coverage over the game scripts.
 - `tools/luac40/` - workspace member that builds the reference Lua 4.0 compiler
   (`luac`) from `vendor/lua40`. It is not a default member, so plain `cargo`
   commands do not need a C compiler.
+- `tools/opcodes/` - workspace member that counts the opcodes used by a directory
+  of chunks, with its tests in `tests/cli.rs`. It is a default member, so plain
+  `cargo` commands build and test it.
 - `vendor/lua40/` - Lua 4.0 reference source and documentation. Consult it when
   implementing or verifying language semantics, but do not copy code into this
   repository unless its public-domain provenance and licensing are clear.
@@ -309,6 +310,7 @@ identical bytecode does. For any parser or Scribe change:
 | `test_nesting.rs` | long chains and deeply nested code |
 | `test_round_trip.rs` | recompiling with `luac40` and comparing bytecode |
 | `tests/cli.rs` | the `luad` executable |
+| `tools/opcodes/tests/cli.rs` | the `opcodes` executable |
 
 Test modules must not import from each other. Put a helper that more than one of
 them needs in `test_support.rs`, which is compiled only for tests.
