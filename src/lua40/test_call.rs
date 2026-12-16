@@ -6,9 +6,12 @@
 //! are the `stacks` reported by `luac -l`. The invalid fixtures are
 //! hand-written variations that no compiler produces.
 
-use super::control_flow_tests::{ab, op, s, u};
-use super::decoder::tests::{decompile, FunctionFixture};
 use super::decoder::Opcode;
+use super::test_support::{
+    ab, decompile, decompile_error, decompile_fixture, make_chunk_with_tables, op, s, u,
+    FunctionFixture, Layout,
+};
+use crate::reader::Endian;
 
 /// `MULT_RET` from `lopcodes.h`: the result count of an open call.
 const MULT_RET: u32 = 255;
@@ -28,17 +31,6 @@ fn main_function<'a>(
         locals: &[],
         protos,
         instructions,
-    }
-}
-
-fn decompile_fixture(main: &FunctionFixture) -> String {
-    decompile(&main.chunk()).unwrap_or_else(|error| panic!("fixture should decompile: {error}"))
-}
-
-fn decompile_error(main: &FunctionFixture) -> String {
-    match decompile(&main.chunk()) {
-        Ok(source) => panic!("fixture should be rejected, got:\n{source}"),
-        Err(error) => error,
     }
 }
 
@@ -206,4 +198,60 @@ fn rejects_one_result_calls_that_end_an_argument_list() {
         error.contains("call at ip2 returns one value but ends an argument or return list"),
         "{error}"
     );
+}
+
+#[test]
+fn parses_call_results_and_tail_calls_without_changing_return_base() {
+    let result_chunk = make_chunk_with_tables(
+        Layout::new(Endian::Little, 4, 4, 4, 8),
+        Some(b"call-result"),
+        &[b"fn", b"result"],
+        &[],
+        &[],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::PushInt, 1),
+            ab(Opcode::Call, 0, 1),
+            u(Opcode::SetGlobal, 1),
+            0,
+        ],
+    );
+    let tail_call_chunk = make_chunk_with_tables(
+        Layout::new(Endian::Little, 4, 4, 4, 8),
+        Some(b"tail-call"),
+        &[b"fn"],
+        &[],
+        &[],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::PushInt, 1),
+            ab(Opcode::TailCall, 0, 0),
+            0,
+        ],
+    );
+    let mismatched_tail_call = make_chunk_with_tables(
+        Layout::new(Endian::Little, 4, 4, 4, 8),
+        Some(b"tail-call-offset"),
+        &[b"fn"],
+        &[],
+        &[],
+        &[
+            u(Opcode::GetGlobal, 0),
+            s(Opcode::PushInt, 1),
+            ab(Opcode::TailCall, 0, 1),
+            0,
+        ],
+    );
+
+    assert_eq!(
+        decompile(&result_chunk).expect("call expression should parse"),
+        "result = fn(1)\n"
+    );
+    assert_eq!(
+        decompile(&tail_call_chunk).expect("tail call should parse"),
+        "return fn(1)\n"
+    );
+    let error = decompile(&mismatched_tail_call)
+        .expect_err("tail call with a different return base is unsupported");
+    assert!(error.contains("return offset 1"), "{error}");
 }

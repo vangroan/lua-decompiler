@@ -9,9 +9,8 @@
 //! instructions that the reference compiler (`luac -s`) produces for one link
 //! or level.
 
-use super::control_flow_tests::{ab, op, s, u};
-use super::decoder::tests::{decompile, make_frame_chunk, FunctionFixture};
 use super::decoder::Opcode;
+use super::test_support::{ab, decompile, make_frame_chunk, op, s, u, FunctionFixture};
 
 /// Strings of the fixtures, by the index that the instructions use.
 const STRINGS: [&[u8]; 3] = [b"a", b"x", b"b"];

@@ -26,7 +26,7 @@ cargo fmt --all                                 # apply formatting
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test                                      # everything that needs no C compiler
 cargo test reconstructs_if_elseif_else_chains   # one test, by name substring
-cargo test lua40::call_tests                    # one test module
+cargo test lua40::test_call                    # one test module
 cargo test --test cli                           # the luad executable tests
 
 cargo run --bin luad -- <chunk>                 # decompile
@@ -83,7 +83,9 @@ round trip that passes locally covers only one chunk layout.
   structured control flow, nested functions, and local naming.
 - `src/lua40/ast.rs` - syntax tree types and AST helper methods.
 - `src/lua40/scribe.rs` - AST-to-Lua source formatter.
-- `src/lua40/*_tests.rs` - end-to-end tests; see [Tests](#tests).
+- `src/lua40/test_*.rs` - end-to-end tests; see [Tests](#tests).
+- `src/lua40/test_support.rs` - instruction encoders, chunk builders, and
+  `decompile` helpers shared by the test modules.
 - `src/bin/luad.rs` - `luad` command-line entry point, tested by `tests/cli.rs`.
 - `scripts/` - Python scanner that reports opcode coverage over the game scripts.
 - `tools/luac40/` - workspace member that builds the reference Lua 4.0 compiler
@@ -122,7 +124,7 @@ source formatting in the same type or method.
   visible in enclosing functions.
 - Recursion is allowed for nesting, up to `MAX_NESTING`, but not for length:
   `elseif` chains, `a + b + c`, and long conditions are handled iteratively
-  (`BoolTree`, the Scribe's `Piece` list). `nesting_tests.rs` guards this.
+  (`BoolTree`, the Scribe's `Piece` list). `test_nesting.rs` guards this.
 
 The output must be Lua 4.0, which differs from Lua 5: there are no `true`,
 `false` or `in` keywords, and only names, upvalues, calls and indexes can be
@@ -287,25 +289,29 @@ The AST is the boundary between bytecode reconstruction and Lua source output.
 A successful decompile does not show that the output is right; a round trip to
 identical bytecode does. For any parser or Scribe change:
 
-1. Add a Lua snippet to `FIXTURES` in `round_trip_tests.rs`. It is checked with
+1. Add a Lua snippet to `FIXTURES` in `test_round_trip.rs`. It is checked with
    and without debug information.
 2. Add an end-to-end test to the matching file below. These tests build chunks
-   with the helpers in `decoder::tests`, such as `make_frame_chunk`, and the
-   instruction helpers `op`, `u`, `s` and `ab` in `control_flow_tests.rs`. Quote
-   the Lua source that `luac -s` compiles to those instructions.
+   with the helpers in `test_support.rs`, such as `FunctionFixture`,
+   `make_frame_chunk`, and the instruction encoders `op`, `u`, `s` and `ab`.
+   Quote the Lua source that `luac -s` compiles to those instructions.
 3. Run the round trips, including `round_trip_corpus` when `data/aquanox`
    exists, because CI cannot run that one.
 
 | File | Covers |
 | --- | --- |
 | `decoder.rs` (`tests` module) | headers, primitive reads, instructions, malformed and truncated chunks |
-| `control_flow_tests.rs` | conditions, loops, and `break` |
-| `assignment_tests.rs` | multiple assignment and multiple-value `local` declarations |
-| `call_tests.rs` | calls that keep all results (`MULT_RET`), tail calls, and return lists |
-| `function_tests.rs` | nested functions, upvalues, parameters, varargs, and local names |
-| `nesting_tests.rs` | long chains and deeply nested code |
-| `round_trip_tests.rs` | recompiling with `luac40` and comparing bytecode |
+| `test_expression.rs` | constants, operators, strings, table operations, and method calls |
+| `test_control_flow.rs` | conditions, loops, and `break` |
+| `test_assignment.rs` | multiple assignment and multiple-value `local` declarations |
+| `test_call.rs` | calls that keep all results (`MULT_RET`), tail calls, and return lists |
+| `test_function.rs` | nested functions, upvalues, parameters, varargs, and local names |
+| `test_nesting.rs` | long chains and deeply nested code |
+| `test_round_trip.rs` | recompiling with `luac40` and comparing bytecode |
 | `tests/cli.rs` | the `luad` executable |
+
+Test modules must not import from each other. Put a helper that more than one of
+them needs in `test_support.rs`, which is compiled only for tests.
 
 If a script in `vendor/lua40/test` cannot round trip yet, list it in
 `SUITE_KNOWN_FAILURES` with part of its failure reason. The test fails once the

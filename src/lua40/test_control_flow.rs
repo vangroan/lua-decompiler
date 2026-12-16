@@ -6,46 +6,12 @@
 //! the expected output reproduces the fixture's bytecode. The invalid
 //! fixtures are hand-written variations that no compiler produces.
 
-use super::decoder::tests::{decompile, make_frame_chunk};
 use super::decoder::Opcode;
-
-/// Excess applied to signed `S` arguments (`MAXARG_S` for 32-bit
-/// instructions with a 6-bit opcode).
-const MAX_ARG_S: i64 = (1 << 25) - 1;
-
-/// Instruction with no argument.
-pub(super) fn op(opcode: Opcode) -> u64 {
-    opcode as u64
-}
-
-/// Instruction with an unsigned `U` argument.
-pub(super) fn u(opcode: Opcode, value: u32) -> u64 {
-    opcode as u64 | (u64::from(value) << 6)
-}
-
-/// Instruction with a signed `S` argument, such as a jump offset relative to
-/// the next instruction.
-pub(super) fn s(opcode: Opcode, value: i32) -> u64 {
-    let biased = u64::try_from(i64::from(value) + MAX_ARG_S).expect("argument in range");
-    opcode as u64 | (biased << 6)
-}
-
-/// Instruction with `A` and `B` arguments.
-pub(super) fn ab(opcode: Opcode, a: u32, b: u32) -> u64 {
-    opcode as u64 | (u64::from(b) << 6) | (u64::from(a) << 15)
-}
-
-fn decompile_frame(max_stack: u32, strings: &[&[u8]], instructions: &[u64]) -> String {
-    decompile(&make_frame_chunk(0, max_stack, strings, instructions))
-        .unwrap_or_else(|error| panic!("fixture should decompile: {error}"))
-}
-
-fn decompile_error(max_stack: u32, strings: &[&[u8]], instructions: &[u64]) -> String {
-    match decompile(&make_frame_chunk(0, max_stack, strings, instructions)) {
-        Ok(source) => panic!("fixture should be rejected, got:\n{source}"),
-        Err(error) => error,
-    }
-}
+use super::test_support::{
+    ab, decompile, decompile_frame, decompile_frame_error, make_chunk, make_chunk_with_tables, op,
+    s, u, Layout,
+};
+use crate::reader::Endian;
 
 #[test]
 fn reconstructs_if_elseif_else_chains() {
@@ -1264,7 +1230,7 @@ fn declares_pending_locals_before_a_branch() {
 fn rejects_branches_that_leave_values_on_the_stack() {
     // if a then <push 1> end: the branch leaves a value that nothing
     // consumes, so the stack at the join differs between the two paths.
-    let error = decompile_error(
+    let error = decompile_frame_error(
         2,
         &[b"a"],
         &[
@@ -1280,7 +1246,7 @@ fn rejects_branches_that_leave_values_on_the_stack() {
 #[test]
 fn rejects_jumps_outside_structured_statements() {
     // A jump at statement level outside any loop is not a `break`.
-    let error = decompile_error(2, &[], &[s(Opcode::Jump, 0), op(Opcode::End)]);
+    let error = decompile_frame_error(2, &[], &[s(Opcode::Jump, 0), op(Opcode::End)]);
     assert!(error.contains("@ip0"), "{error}");
     assert!(
         error.contains("does not belong to a structured statement"),
@@ -1289,7 +1255,7 @@ fn rejects_jumps_outside_structured_statements() {
 
     // The inner test exits to ip7, past the outer `if` body that ends at
     // ip6 with no jump that could have been threaded there.
-    let error = decompile_error(
+    let error = decompile_frame_error(
         2,
         &[b"a", b"b", b"x"],
         &[
@@ -1314,7 +1280,7 @@ fn rejects_jumps_outside_structured_statements() {
 #[test]
 fn rejects_for_loops_without_a_matching_loop_instruction() {
     // FORPREP jumps to ip5, but ip4 is not a FORLOOP back to ip4.
-    let error = decompile_error(
+    let error = decompile_frame_error(
         4,
         &[],
         &[
@@ -1338,7 +1304,7 @@ fn rejects_value_conditions_used_as_statements() {
     // JMPONF keeps its value only in an expression, but the code between
     // the jump and its target is a statement rather than the value's
     // second operand.
-    let error = decompile_error(
+    let error = decompile_frame_error(
         2,
         &[b"a", b"b"],
         &[
@@ -1353,4 +1319,45 @@ fn rejects_value_conditions_used_as_statements() {
         error.contains("do not form a structured condition"),
         "{error}"
     );
+}
+
+#[test]
+fn preserves_forward_jump_le_blocks_and_rejects_backward_branches() {
+    let forward = make_chunk_with_tables(
+        Layout::new(Endian::Little, 4, 4, 4, 8),
+        Some(b"if-block"),
+        &[b"answer"],
+        &[],
+        &[],
+        &[
+            s(Opcode::PushInt, 1),
+            s(Opcode::PushInt, 2),
+            s(Opcode::JumpLe, 2),
+            s(Opcode::PushInt, 3),
+            u(Opcode::SetGlobal, 0),
+            0,
+        ],
+    );
+    assert_eq!(
+        decompile(&forward).expect("forward comparison block should parse"),
+        "if 1 > 2 then\n    answer = 3\nend\n"
+    );
+
+    let backward = make_chunk(
+        Layout::new(Endian::Little, 4, 4, 4, 8),
+        Some(b"backward-branch"),
+        &[],
+        &[
+            s(Opcode::PushInt, 1),
+            s(Opcode::PushInt, 2),
+            s(Opcode::JumpLe, -1),
+            0,
+        ],
+    );
+    let error = decompile(&backward).expect_err("a branch to itself closes no loop");
+    assert!(
+        error.contains("backward conditional branch to ip2"),
+        "{error}"
+    );
+    assert!(error.contains("ip2"), "{error}");
 }

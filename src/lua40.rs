@@ -26,24 +26,28 @@
 //! 3. [`Scribe`] formats the syntax tree as Lua 4.0 source text. It refuses
 //!    to write a tree that has no valid Lua 4.0 form.
 
-#[cfg(test)]
-mod assignment_tests;
 mod ast;
 mod branch;
-#[cfg(test)]
-mod call_tests;
 mod cfg;
-#[cfg(test)]
-mod control_flow_tests;
 mod decoder;
-#[cfg(test)]
-mod function_tests;
-#[cfg(test)]
-mod nesting_tests;
 mod parser;
-#[cfg(test)]
-mod round_trip_tests;
 mod scribe;
+#[cfg(test)]
+mod test_assignment;
+#[cfg(test)]
+mod test_call;
+#[cfg(test)]
+mod test_control_flow;
+#[cfg(test)]
+mod test_expression;
+#[cfg(test)]
+mod test_function;
+#[cfg(test)]
+mod test_nesting;
+#[cfg(test)]
+mod test_round_trip;
+#[cfg(test)]
+mod test_support;
 
 pub use decoder::{Decoder, Opcode, Proto};
 pub use parser::Parser;

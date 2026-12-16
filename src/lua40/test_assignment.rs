@@ -6,9 +6,8 @@
 //! Frame sizes are the `stacks` reported by `luac -l`. The invalid fixtures
 //! are hand-written variations that no compiler produces.
 
-use super::control_flow_tests::{ab, op, s, u};
-use super::decoder::tests::{decompile, FunctionFixture};
 use super::decoder::Opcode;
+use super::test_support::{ab, decompile, decompile_fixture, op, s, u, FunctionFixture};
 
 /// Stripped main function.
 fn main_function<'a>(
@@ -25,10 +24,6 @@ fn main_function<'a>(
         protos: vec![],
         instructions,
     }
-}
-
-fn decompile_fixture(main: &FunctionFixture) -> String {
-    decompile(&main.chunk()).unwrap_or_else(|error| panic!("fixture should decompile: {error}"))
 }
 
 #[test]
