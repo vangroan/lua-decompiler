@@ -9,15 +9,30 @@ pub struct Error {
     located: bool,
 }
 
+/// Cause of an [`Error`], as returned by [`Error::kind`].
 #[derive(Debug)]
 pub enum ErrorKind {
+    /// The chunk is malformed, or its layout is not supported. Holds the
+    /// message.
     Decoder(String),
+    /// The chunk was decoded, but its instructions could not be turned into
+    /// Lua source. Holds the message.
     Parser(String),
+    /// Reading or writing failed.
     Io(std::io::Error),
+    /// Writing the source text failed.
     Fmt(std::fmt::Error),
 }
 
 impl Error {
+    /// What caused the error.
+    ///
+    /// The messages inside do not name the kind; the [`Display`](fmt::Display)
+    /// form of the error does.
+    pub fn kind(&self) -> &ErrorKind {
+        &self.kind
+    }
+
     pub fn new_decoder(message: impl ToString) -> Self {
         Error {
             kind: ErrorKind::Decoder(message.to_string()),

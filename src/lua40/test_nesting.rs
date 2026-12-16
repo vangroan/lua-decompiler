@@ -11,6 +11,8 @@
 
 use super::decoder::Opcode;
 use super::test_support::{ab, decompile, make_frame_chunk, op, s, u, FunctionFixture};
+use super::Options;
+use crate::errors::ErrorKind;
 
 /// Strings of the fixtures, by the index that the instructions use.
 const STRINGS: [&[u8]; 3] = [b"a", b"x", b"b"];
@@ -116,8 +118,8 @@ fn parses_long_chains_of_conditions() {
     assert_eq!(tests, TESTS);
 }
 
-/// Decompile `if a then x = 1 if a then x = 1 ... end end`, `depth` deep.
-fn decompile_nested_ifs(depth: usize) -> Result<String, String> {
+/// Chunk of `if a then x = 1 if a then x = 1 ... end end`, `depth` deep.
+fn nested_ifs(depth: usize) -> Vec<u8> {
     let mut instructions = Vec::new();
     for index in 0..depth {
         // The test, its block and the nested statements, up to the final
@@ -130,11 +132,11 @@ fn decompile_nested_ifs(depth: usize) -> Result<String, String> {
         ]);
     }
     instructions.push(0);
-    decompile_main(&instructions)
+    make_frame_chunk(0, 2, &STRINGS, &instructions)
 }
 
-/// Decompile `x = function() x = function() ... end end`, `depth` deep.
-fn decompile_nested_functions(depth: usize) -> Result<String, String> {
+/// Chunk of `x = function() x = function() ... end end`, `depth` deep.
+fn nested_functions(depth: usize) -> Vec<u8> {
     let function = |protos: Vec<FunctionFixture<'static>>| {
         let mut instructions = Vec::new();
         if !protos.is_empty() {
@@ -153,24 +155,67 @@ fn decompile_nested_functions(depth: usize) -> Result<String, String> {
     };
     let innermost = function(vec![]);
     let main = (0..depth).fold(innermost, |nested, _| function(vec![nested]));
-    decompile(&main.chunk())
+    main.chunk()
 }
 
 #[test]
 fn limits_the_nesting_of_blocks_and_functions() {
     // The main chunk is the first of 200 levels.
-    let source = decompile_nested_ifs(199).expect("199 nested blocks should decompile");
+    let source = decompile(&nested_ifs(199)).expect("199 nested blocks should decompile");
     assert_eq!(source.matches("if a then").count(), 199);
-    let source = decompile_nested_functions(199).expect("199 nested functions should decompile");
+    let source = decompile(&nested_functions(199)).expect("199 nested functions should decompile");
     assert_eq!(source.matches("function x()").count(), 199);
 
-    for error in [decompile_nested_ifs(200), decompile_nested_functions(200)] {
-        let error = error.expect_err("200 nested levels should be rejected");
+    for chunk in [nested_ifs(200), nested_functions(200)] {
+        let error = decompile(&chunk).expect_err("200 nested levels should be rejected");
         assert!(
             error.contains("code is nested more than 200 levels deep"),
             "{error}"
         );
     }
     // Far past the limit, where the recursion would overflow the stack.
-    decompile_nested_ifs(20_000).expect_err("20,000 nested levels should be rejected");
+    decompile(&nested_ifs(20_000)).expect_err("20,000 nested levels should be rejected");
+}
+
+#[test]
+fn max_nesting_sets_the_limit_of_blocks_and_functions() {
+    let options = |max_nesting| Options {
+        max_nesting,
+        ..Options::default()
+    };
+    // The main chunk is a level too. Nested functions have their own parsers,
+    // which must use the same limit.
+    for chunk in [nested_ifs(4), nested_functions(4)] {
+        super::decompile(&chunk, &options(5)).expect("5 levels should decompile");
+        let error = super::decompile(&chunk, &options(4)).expect_err("5 levels exceed 4");
+        assert!(matches!(error.kind(), ErrorKind::Parser(_)), "{error}");
+        assert!(
+            error.to_string().contains("nested more than 4 levels deep"),
+            "{error}"
+        );
+    }
+
+    // Above the default.
+    super::decompile(&nested_ifs(210), &options(211)).expect("211 levels should decompile");
+}
+
+#[test]
+fn max_proto_depth_sets_the_limit_of_nested_functions() {
+    let options = |max_proto_depth| Options {
+        max_proto_depth,
+        ..Options::default()
+    };
+    // The main function is at depth 0.
+    super::decompile(&nested_functions(0), &options(0)).expect("depth 0 should decompile");
+    let chunk = nested_functions(4);
+    super::decompile(&chunk, &options(4)).expect("depth 4 should decompile");
+    let error = super::decompile(&chunk, &options(3)).expect_err("depth 4 exceeds 3");
+    assert!(matches!(error.kind(), ErrorKind::Decoder(_)), "{error}");
+    assert!(
+        error.to_string().contains("prototype nesting exceeds 3"),
+        "{error}"
+    );
+
+    // Blocks do not count.
+    super::decompile(&nested_ifs(4), &options(0)).expect("blocks are not functions");
 }

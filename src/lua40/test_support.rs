@@ -9,8 +9,8 @@
 //! use the [`CORPUS`] layout. Tests that vary the header, the source name or
 //! the number constants use [`make_chunk`] and [`make_chunk_with_tables`].
 
-use super::decoder::{Decoder, Opcode, ID_CHUNK, LUA_VERSION, TEST_NUMBER};
-use super::{Parser, Scribe};
+use super::decoder::{Opcode, ID_CHUNK, LUA_VERSION, TEST_NUMBER};
+use super::Options;
 use crate::reader::Endian;
 
 // ----------------------------------------------------------------------------
@@ -369,20 +369,13 @@ pub(super) fn decompile(chunk: &[u8]) -> Result<String, String> {
     decompile_with(chunk, false)
 }
 
-/// Decompile a chunk, choosing whether [`Parser::infer_self`] is enabled.
+/// Decompile a chunk, choosing whether [`Options::infer_self`] is enabled.
 pub(super) fn decompile_with(chunk: &[u8], infer_self: bool) -> Result<String, String> {
-    let proto = Decoder::new(chunk)
-        .decode()
-        .map_err(|error| error.to_string())?;
-    let syntax = Parser::new(&proto)
-        .infer_self(infer_self)
-        .parse()
-        .map_err(|error| error.to_string())?;
-    let mut source = String::new();
-    Scribe::new()
-        .fmt_syntax(&mut source, &syntax)
-        .map_err(|error| error.to_string())?;
-    Ok(source)
+    let options = Options {
+        infer_self,
+        ..Options::default()
+    };
+    super::decompile(chunk, &options).map_err(|error| error.to_string())
 }
 
 /// Decompile a chunk that must be accepted, and return its source.

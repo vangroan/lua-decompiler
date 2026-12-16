@@ -71,7 +71,8 @@ round trip that passes locally covers only one chunk layout.
 - `src/errors.rs` - shared error result type and error categories.
 - `src/reader.rs` - `Endian` and `NumberType`, used by the decoder. Its
   `CodeReader` is an unused stub.
-- `src/lua40.rs` - Lua 4.0 module root and public API re-exports.
+- `src/lua40.rs` - Lua 4.0 module root: `decompile`, which runs the whole
+  pipeline, its `Options`, and the public API re-exports.
 - `src/lua40/decoder.rs` - chunk format, decoder, opcode IR, prototypes, and the
   disassembly listing.
 - `src/lua40/cfg.rs` - jump targets, incoming edges, jump threading, and
@@ -123,9 +124,10 @@ source formatting in the same type or method.
   copies taken when the closure is created, not shared variables. Generated
   local names must avoid every global and debug name in the chunk and the names
   visible in enclosing functions.
-- Recursion is allowed for nesting, up to `MAX_NESTING`, but not for length:
-  `elseif` chains, `a + b + c`, and long conditions are handled iteratively
-  (`BoolTree`, the Scribe's `Piece` list). `test_nesting.rs` guards this.
+- Recursion is allowed for nesting, up to `Options::max_proto_depth` and
+  `Options::max_nesting`, but not for length: `elseif` chains, `a + b + c`, and
+  long conditions are handled iteratively (`BoolTree`, the Scribe's `Piece`
+  list). `test_nesting.rs` guards this.
 
 The output must be Lua 4.0, which differs from Lua 5: there are no `true`,
 `false` or `in` keywords, and only names, upvalues, calls and indexes can be
@@ -310,6 +312,7 @@ identical bytecode does. For any parser or Scribe change:
 | `test_nesting.rs` | long chains and deeply nested code |
 | `test_round_trip.rs` | recompiling with `luac40` and comparing bytecode |
 | `tests/cli.rs` | the `luad` executable |
+| `tests/library.rs` | the public library API, as an external caller uses it |
 | `tools/opcodes/tests/cli.rs` | the `opcodes` executable |
 
 Test modules must not import from each other. Put a helper that more than one of

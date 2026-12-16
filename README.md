@@ -40,6 +40,22 @@ is a guess:
 
 The output compiles to the same bytecode with and without the option.
 
+## Library
+
+`lua40::decompile` converts the bytes of a compiled chunk to Lua source:
+
+```rust
+use lua_decompiler::lua40::{decompile, Options};
+
+let source = decompile(&chunk, &Options::default())?;
+```
+
+Deeply nested code needs more call stack. `Options` has limits for the nesting,
+`max_proto_depth` and `max_nesting`; lower them to decompile untrusted chunks on
+a thread with a small stack.
+
+To inspect the instructions without decompiling them, use `lua40::Decoder`.
+
 ## Releasing
 
 1. In a pull request, change `version` in `Cargo.toml` and run `cargo check` to
