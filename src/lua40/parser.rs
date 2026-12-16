@@ -11,7 +11,7 @@
 //! value, and a backward jump target starts a loop. Nested blocks are parsed
 //! with the same operand stack and must leave it as they found it.
 //!
-//! Syntax nodes are buffered per instruction and collected into a [`Block`]
+//! Statements are buffered per instruction and collected into a [`Block`]
 //! when the block that contains them is complete. This lets a local
 //! declaration discovered late be placed at the instruction that pushed its
 //! initial value.
@@ -45,7 +45,7 @@ use std::rc::Rc;
 
 use super::ast::{
     as_lua_name, is_lua_name, Assign, BinExpr, BinOp, Block, Call, Expr, Field, FuncName, Function,
-    FunctionStmt, GenericFor, Ident, IfBlock, IfClause, Index, Lit, LocalVar, Node, NumericFor,
+    FunctionStmt, GenericFor, Ident, IfBlock, IfClause, Index, Lit, LocalVar, NumericFor,
     RepeatLoop, Stmt, Syntax, UnaryExpr, UnaryOp, Var, WhileLoop,
 };
 use super::branch::{Atom, BoolNode, BoolTree, Shape, ValueTail};
@@ -102,8 +102,8 @@ pub(super) struct Parser<'a> {
     /// Stack that mimics the operand stack used in the virtual machine.
     stack: Vec<StackValue>,
 
-    /// Space for the syntax tree nodes that are being built.
-    nodes: Vec<Vec<Node>>,
+    /// Space for the statements that are being built, by instruction.
+    stmts: Vec<Vec<Stmt>>,
 
     /// Loops enclosing the code being parsed, innermost last.
     loops: Vec<LoopFrame>,
@@ -157,17 +157,17 @@ struct Local {
     stack_offset: u32,
     /// Declaration statement of the local. `None` for locals that have no
     /// statement of their own: parameters and loop control variables.
-    declared: Option<NodePosition>,
+    declared: Option<StmtPosition>,
 }
 
-/// Position of a syntax node in the parser's node buffer.
+/// Position of a statement in the parser's statement buffer.
 ///
 /// The locals of one declaration, as in `local a, b = f()`, share it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct NodePosition {
-    /// Instruction that the node is buffered at.
+struct StmtPosition {
+    /// Instruction that the statement is buffered at.
     ip: Ip,
-    /// Index among the nodes of that instruction.
+    /// Index among the statements of that instruction.
     index: usize,
 }
 
@@ -237,7 +237,7 @@ impl<'a> Parser<'a> {
             first_param_is_self: false,
             cfg: Cfg::new(&proto.ops),
             stack: vec![],
-            nodes: (0..proto.ops.len()).map(|_| Vec::new()).collect(),
+            stmts: (0..proto.ops.len()).map(|_| Vec::new()).collect(),
             loops: vec![],
             until: None,
             local_end: 0,
@@ -617,42 +617,42 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn emit_node(&mut self, ip: Ip, node: Node) -> Result<()> {
-        let nodes = self
-            .nodes
+    fn emit_stmt(&mut self, ip: Ip, stmt: Stmt) -> Result<()> {
+        let stmts = self
+            .stmts
             .get_mut(ip.as_usize())
-            .ok_or_else(|| Error::new_parser("instruction has no syntax node slot"))?;
-        nodes.push(node);
+            .ok_or_else(|| Error::new_parser("instruction has no statement slot"))?;
+        stmts.push(stmt);
         Ok(())
     }
 
-    /// Position of the next node that [`Self::emit_node`] adds at `ip`.
-    fn next_node_position(&self, ip: Ip) -> Result<NodePosition> {
-        let nodes = self
-            .nodes
+    /// Position of the next statement that [`Self::emit_stmt`] adds at `ip`.
+    fn next_stmt_position(&self, ip: Ip) -> Result<StmtPosition> {
+        let stmts = self
+            .stmts
             .get(ip.as_usize())
-            .ok_or_else(|| Error::new_parser("instruction has no syntax node slot"))?;
-        Ok(NodePosition {
+            .ok_or_else(|| Error::new_parser("instruction has no statement slot"))?;
+        Ok(StmtPosition {
             ip,
-            index: nodes.len(),
+            index: stmts.len(),
         })
     }
 
-    /// Take the nodes from position `start` up to and including those of
+    /// Take the statements from position `start` up to and including those of
     /// the instruction at `last`.
-    fn take_nodes(&mut self, start: NodePosition, last: Ip) -> Result<Vec<Node>> {
+    fn take_stmts(&mut self, start: StmtPosition, last: Ip) -> Result<Vec<Stmt>> {
         let mut slots = self
-            .nodes
+            .stmts
             .get_mut(start.ip.as_usize()..=last.as_usize())
             .unwrap_or_default()
             .iter_mut();
         let first = slots
             .next()
-            .filter(|nodes| start.index <= nodes.len())
-            .ok_or_else(|| Error::new_parser("declaration is not among the syntax nodes"))?;
-        let mut nodes = first.split_off(start.index);
-        nodes.extend(slots.flat_map(std::mem::take));
-        Ok(nodes)
+            .filter(|stmts| start.index <= stmts.len())
+            .ok_or_else(|| Error::new_parser("declaration is not among the buffered statements"))?;
+        let mut stmts = first.split_off(start.index);
+        stmts.extend(slots.flat_map(std::mem::take));
+        Ok(stmts)
     }
 
     /// Name of the local in `stack_offset` at `ip` from the chunk's debug
@@ -715,14 +715,14 @@ impl<'a> Parser<'a> {
             ))
             .into();
         }
-        let declared = self.next_node_position(ip)?;
+        let declared = self.next_stmt_position(ip)?;
         let name = self.bind_next_local(ip, declared)?;
-        self.emit_node(
+        self.emit_stmt(
             ip,
-            Node::Stmt(Stmt::LocalVar(LocalVar {
+            Stmt::LocalVar(LocalVar {
                 names: vec![Ident::new(&name)],
                 values: vec![rhs],
-            })),
+            }),
         )?;
         Ok(name)
     }
@@ -734,7 +734,7 @@ impl<'a> Parser<'a> {
     /// A generated name avoids the names generated in them, which were chosen
     /// before the local was known. A closure at `declared` itself is the
     /// local's own initializer, where the local is not visible yet.
-    fn bind_next_local(&mut self, ip: Ip, declared: NodePosition) -> Result<String> {
+    fn bind_next_local(&mut self, ip: Ip, declared: StmtPosition) -> Result<String> {
         let stack_offset = self.local_end;
         let name = self.debug_local_name(stack_offset, ip).unwrap_or_else(|| {
             self.local_namer.next_avoiding(|name| {
@@ -779,7 +779,7 @@ impl<'a> Parser<'a> {
                 Slot::MultiCall { call, results } => (vec![Expr::Call(call)], results),
                 slot => (vec![StackValue { slot, origin }.into_expr()?], 1),
             };
-            let declared = self.next_node_position(origin)?;
+            let declared = self.next_stmt_position(origin)?;
             let mut names = vec![Ident::new(self.bind_next_local(ip, declared)?)];
             for _ in 1..slots {
                 match self.stack.first() {
@@ -798,10 +798,7 @@ impl<'a> Parser<'a> {
                 }
                 names.push(Ident::new(self.bind_next_local(ip, declared)?));
             }
-            self.emit_node(
-                origin,
-                Node::Stmt(Stmt::LocalVar(LocalVar { names, values })),
-            )?;
+            self.emit_stmt(origin, Stmt::LocalVar(LocalVar { names, values }))?;
         }
         Ok(())
     }
@@ -887,7 +884,7 @@ impl<'a> Parser<'a> {
             self.declare_local(stack_offset, ip, rhs)?;
         } else {
             let name = self.local_name(stack_offset, ip)?;
-            self.emit_node(ip, Node::Stmt(assignment(Var::Name(Ident::new(name)), rhs)))?;
+            self.emit_stmt(ip, assignment(Var::Name(Ident::new(name)), rhs))?;
         }
         Ok(())
     }
@@ -895,7 +892,7 @@ impl<'a> Parser<'a> {
     fn parse_set_global(&mut self, ip: Ip, string_id: u32) -> Result<()> {
         let name = self.name_constant(string_id)?;
         let rhs = self.pop_expr()?;
-        self.emit_node(ip, Node::Stmt(assignment(Var::Name(Ident::new(name)), rhs)))
+        self.emit_stmt(ip, assignment(Var::Name(Ident::new(name)), rhs))
     }
 
     /// `OP_PUSHUPVALUE U`: `- -> Upvalue[u]`, written `%name`.
@@ -1075,9 +1072,9 @@ impl<'a> Parser<'a> {
             .into();
         }
 
-        let nodes = self.take_nodes(first, ip)?;
+        let stmts = self.take_stmts(first, ip)?;
         self.unbind_locals(count);
-        self.emit_node(first.ip, Node::Stmt(Stmt::Block(block_of(nodes))))
+        self.emit_stmt(first.ip, Stmt::Block(block_of(stmts)))
     }
 
     fn parse_binary_op(&mut self, ip: Ip, op: BinOp) -> Result<()> {
@@ -1199,7 +1196,7 @@ impl<'a> Parser<'a> {
             0 if self.cfg.op(ip.offset(1)).is_some_and(is_store) => {
                 self.push_slot(ip, Slot::Discarded(call))
             }
-            0 => self.emit_node(ip, Node::Stmt(Stmt::Call(call))),
+            0 => self.emit_stmt(ip, Stmt::Call(call)),
             1 => self.push_expr(ip, Expr::Call(call)),
             MULT_RET => self.push_slot(ip, Slot::OpenCall(call)),
             _ => {
@@ -1232,14 +1229,14 @@ impl<'a> Parser<'a> {
         let call = self.take_call_operands(ip, stack_offset)?;
         let mut values = self.take_return_values(ip, return_offset)?;
         values.push(Expr::Call(Box::new(call)));
-        self.emit_node(ip, Node::Stmt(Stmt::Return(values)))
+        self.emit_stmt(ip, Stmt::Return(values))
     }
 
     /// `OP_RETURN U`: returns the values from stack offset `U` to the top.
     fn parse_return(&mut self, ip: Ip, stack_offset: u32) -> Result<()> {
         self.promote_locals_below(stack_offset, ip)?;
         let values = self.take_return_values(ip, stack_offset)?;
-        self.emit_node(ip, Node::Stmt(Stmt::Return(values)))
+        self.emit_stmt(ip, Stmt::Return(values))
     }
 
     /// Declare the pending values below stack offset `stack_offset` as
@@ -1367,9 +1364,9 @@ impl<'a> Parser<'a> {
         else {
             return Err(err_stack_underflow());
         };
-        self.emit_node(
+        self.emit_stmt(
             ip,
-            Node::Stmt(assignment(Var::Index(Box::new(Index { table, key })), rhs)),
+            assignment(Var::Index(Box::new(Index { table, key })), rhs),
         )?;
         self.parse_merged_pop(ip, pop_count - 3, mode)
     }
@@ -1622,10 +1619,7 @@ impl<'a> Parser<'a> {
                 }
             });
         }
-        self.emit_node(
-            ip,
-            Node::Stmt(Stmt::Assign(Box::new(Assign { targets, values }))),
-        )?;
+        self.emit_stmt(ip, Stmt::Assign(Box::new(Assign { targets, values })))?;
         match merged_pop {
             Some((store, count)) => self
                 .parse_merged_pop(store, count, Mode::Block(scope))
@@ -1694,12 +1688,12 @@ impl<'a> Parser<'a> {
     /// Collect the statements emitted in `[start, end)` into a block (see
     /// [`block_of`]).
     fn collect_block(&mut self, start: Ip, end: Ip) -> Block {
-        let nodes = self
-            .nodes
+        let stmts = self
+            .stmts
             .get_mut(start.as_usize()..end.as_usize())
             .map(|slots| slots.iter_mut().flat_map(std::mem::take).collect())
             .unwrap_or_default();
-        block_of(nodes)
+        block_of(stmts)
     }
 
     /// Parse a nested block in `[start, end)` and check that it leaves the
@@ -1727,9 +1721,9 @@ impl<'a> Parser<'a> {
         // the statements since its first local. That is this block itself,
         // not a nested one: at most one level is dropped, because a nested
         // block has an `OP_POP` of its own.
-        if let Some(Node::Stmt(Stmt::Block(_))) = block.nodes.last() {
-            if let Some(Node::Stmt(Stmt::Block(own))) = block.nodes.pop() {
-                block.nodes.extend(own.nodes);
+        if let Some(Stmt::Block(_)) = block.stmts.last() {
+            if let Some(Stmt::Block(own)) = block.stmts.pop() {
+                block.stmts.extend(own.stmts);
             }
         }
         Ok(block)
@@ -1768,7 +1762,7 @@ impl<'a> Parser<'a> {
             ))
             .into();
         }
-        self.emit_node(ip, Node::Stmt(Stmt::Break))?;
+        self.emit_stmt(ip, Stmt::Break)?;
         let next = ip.offset(1);
         Ok(if popped > 0 { next.offset(1) } else { next })
     }
@@ -2042,10 +2036,7 @@ impl<'a> Parser<'a> {
             cond = build_tree(&elseif.tree, exprs, None)?;
             ranges = elseif.ranges;
         };
-        self.emit_node(
-            at,
-            Node::Stmt(Stmt::If(Box::new(IfBlock { clauses, else_ }))),
-        )?;
+        self.emit_stmt(at, Stmt::If(Box::new(IfBlock { clauses, else_ })))?;
         Ok(if_end)
     }
 
@@ -2151,10 +2142,7 @@ impl<'a> Parser<'a> {
         let body = self.parse_nested_block(body_start, scope, skip_loop_head);
         self.loops.pop();
         let body = body?;
-        self.emit_node(
-            head,
-            Node::Stmt(Stmt::While(Box::new(WhileLoop { cond, body }))),
-        )?;
+        self.emit_stmt(head, Stmt::While(Box::new(WhileLoop { cond, body })))?;
         Ok(exit)
     }
 
@@ -2180,10 +2168,7 @@ impl<'a> Parser<'a> {
                 "loop with a backward branch at ip{back} has no until condition"
             ))
         })?;
-        self.emit_node(
-            head,
-            Node::Stmt(Stmt::Repeat(Box::new(RepeatLoop { body, cond }))),
-        )?;
+        self.emit_stmt(head, Stmt::Repeat(Box::new(RepeatLoop { body, cond })))?;
         Ok(exit)
     }
 
@@ -2265,15 +2250,15 @@ impl<'a> Parser<'a> {
             Expr::Literal(Lit::Int(1)) => None,
             step => Some(step),
         };
-        self.emit_node(
+        self.emit_stmt(
             ip,
-            Node::Stmt(Stmt::NumericFor(Box::new(NumericFor {
+            Stmt::NumericFor(Box::new(NumericFor {
                 var: Ident::new(&names[0]),
                 start,
                 limit,
                 step,
                 body,
-            }))),
+            })),
         )?;
         Ok(exit)
     }
@@ -2300,14 +2285,14 @@ impl<'a> Parser<'a> {
         self.loops.pop();
         self.unbind_locals(3);
         let body = body?;
-        self.emit_node(
+        self.emit_stmt(
             ip,
-            Node::Stmt(Stmt::GenericFor(Box::new(GenericFor {
+            Stmt::GenericFor(Box::new(GenericFor {
                 key: Ident::new(&names[1]),
                 value: Ident::new(&names[2]),
                 table,
                 body,
-            }))),
+            })),
         )?;
         Ok(exit)
     }
@@ -2324,18 +2309,16 @@ impl<'a> Parser<'a> {
 /// while a do do f() break end g() end
 /// while a do f() do break end g() end
 /// ```
-fn block_of(mut nodes: Vec<Node>) -> Block {
-    if let Some((_, earlier)) = nodes.split_last_mut() {
-        for node in earlier {
-            if let Node::Stmt(stmt @ (Stmt::Break | Stmt::Return(_))) = node {
+fn block_of(mut stmts: Vec<Stmt>) -> Block {
+    if let Some((_, earlier)) = stmts.split_last_mut() {
+        for stmt in earlier {
+            if matches!(stmt, Stmt::Break | Stmt::Return(_)) {
                 let inner = std::mem::replace(stmt, Stmt::Break);
-                *stmt = Stmt::Block(Block {
-                    nodes: vec![Node::Stmt(inner)],
-                });
+                *stmt = Stmt::Block(Block { stmts: vec![inner] });
             }
         }
     }
-    Block { nodes }
+    Block { stmts }
 }
 
 /// Build the expression of a boolean tree from its atoms' expressions and

@@ -276,8 +276,8 @@ The AST is the boundary between bytecode reconstruction and Lua source output.
 - Check for stack underflow before popping or indexing, and check block
   boundaries before collecting statements into a block.
 - Define inclusive and exclusive range ends explicitly.
-- Move AST nodes out of the node buffer; do not clone them unless an analysis
-  really needs it.
+- Move statements out of the statement buffer; do not clone them unless an
+  analysis really needs it.
 - Keep local-variable promotion rules in the parser, and document how an
   existing expression becomes a declaration.
 - Document how each opcode changes stack depth or ownership; do not hide stack
@@ -287,8 +287,8 @@ The AST is the boundary between bytecode reconstruction and Lua source output.
 
 - The Scribe renders a valid AST. It must not change or infer semantics, or
   reparse emitted source.
-- Keep formatting methods separate by AST layer: block, node, statement,
-  expression, and condition.
+- Keep formatting methods separate by AST layer: block, statement, expression,
+  and condition.
 - Change indentation through `with_indent`, or through `Piece::Indent` and
   `Piece::Dedent` inside an expression, so that it is restored when formatting
   fails.
