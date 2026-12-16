@@ -729,6 +729,7 @@ impl<'a> Decoder<'a> {
         self.check_number_format(self.header.number_type)?;
 
         let proto = self.read_function("main", 0)?;
+        Self::validate_main(&proto)?;
         if self.cursor.position() != self.code.len() as u64 {
             return Error::new_decoder(format!(
                 "{} trailing bytes after the main prototype",
@@ -742,6 +743,23 @@ impl<'a> Decoder<'a> {
 }
 
 impl<'a> Decoder<'a> {
+    /// Check that the main function of the chunk takes no parameters.
+    ///
+    /// `open_func` in `lparser.c` sets `numparams` and `is_vararg` to 0 for
+    /// the main function. Lua source cannot declare parameters for a chunk, so
+    /// decompiling one that has them would turn each use into a global.
+    fn validate_main(main: &Proto) -> Result<()> {
+        if main.num_params != 0 || main.is_vararg {
+            return Error::new_decoder(format!(
+                "main function must not take parameters, found {} fixed parameters{}",
+                main.num_params,
+                if main.is_vararg { " and varargs" } else { "" }
+            ))
+            .into();
+        }
+        Ok(())
+    }
+
     fn read_bytemark(&mut self) -> Result<()> {
         let bytemark = self.read_u8("chunk marker")?;
         if bytemark == ID_CHUNK {
@@ -1083,6 +1101,32 @@ impl<'a> Decoder<'a> {
                 Ok(())
             }
         };
+        // `offset` is relative to the next instruction.
+        let check_jump = |offset: i32| -> Result<()> {
+            let next = i64::try_from(index)
+                .map_err(|_| {
+                    Error::new_decoder(format!(
+                        "instruction index at {path}@ip{index} cannot be represented"
+                    ))
+                })?
+                .checked_add(1)
+                .ok_or_else(|| {
+                    Error::new_decoder(format!("instruction index overflows at {path}@ip{index}"))
+                })?;
+            let target = next.checked_add(i64::from(offset)).ok_or_else(|| {
+                Error::new_decoder(format!("jump target overflows at {path}@ip{index}"))
+            })?;
+            let instruction_count = i64::try_from(instruction_count).map_err(|_| {
+                Error::new_decoder(format!("{path} instruction count cannot be represented"))
+            })?;
+            if target < 0 || target >= instruction_count {
+                return Error::new_decoder(format!(
+                    "jump offset {offset} at {path}@ip{index} targets outside the instruction stream"
+                ))
+                .into();
+            }
+            Ok(())
+        };
 
         match op {
             Op::PushString { string_id }
@@ -1140,32 +1184,10 @@ impl<'a> Decoder<'a> {
             | Op::ForPrep { offset }
             | Op::ForLoop { offset }
             | Op::LForPrep { offset }
-            | Op::LForLoop { offset } => {
-                let next = i64::try_from(index)
-                    .map_err(|_| {
-                        Error::new_decoder(format!(
-                            "instruction index at {path}@ip{index} cannot be represented"
-                        ))
-                    })?
-                    .checked_add(1)
-                    .ok_or_else(|| {
-                        Error::new_decoder(format!(
-                            "instruction index overflows at {path}@ip{index}"
-                        ))
-                    })?;
-                let target = next.checked_add(i64::from(*offset)).ok_or_else(|| {
-                    Error::new_decoder(format!("jump target overflows at {path}@ip{index}"))
-                })?;
-                let instruction_count = i64::try_from(instruction_count).map_err(|_| {
-                    Error::new_decoder(format!("{path} instruction count cannot be represented"))
-                })?;
-                if target < 0 || target >= instruction_count {
-                    return Error::new_decoder(format!(
-                        "jump offset {offset} at {path}@ip{index} targets outside the instruction stream"
-                    ))
-                    .into();
-                }
-            }
+            | Op::LForLoop { offset } => check_jump(*offset)?,
+            // The instruction pushes `nil` and skips the next one, as a jump
+            // with offset 1 does: see `OP_PUSHNILJMP` in `lvm.c`.
+            Op::PushNilJump => check_jump(1)?,
             _ => {}
         }
 
@@ -1469,7 +1491,7 @@ impl fmt::Display for Proto {
 mod tests {
     use super::{Decoder, Endian, NumberType, Op, Opcode, Proto, DEFAULT_MAX_PROTO_DEPTH};
     use crate::lua40::test_support::{
-        ab, make_chunk, make_chunk_with_tables, make_function, op, s, u, Layout,
+        ab, make_chunk, make_chunk_with_tables, make_function, op, s, u, FunctionFixture, Layout,
     };
 
     fn decode(bytes: &[u8]) -> crate::errors::Result<Proto> {
@@ -1929,6 +1951,68 @@ mod tests {
             .expect_err("out-of-range branch must fail")
             .to_string();
         assert!(jump_error.contains("targets outside the instruction stream"));
+    }
+
+    #[test]
+    fn rejects_push_nil_jump_that_skips_the_final_end() {
+        let layout = Layout::new(Endian::Little, 4, 4, 4, 8);
+        let outside = [op(Opcode::PushNilJump), op(Opcode::End)];
+
+        let error = decode(&make_chunk(layout, Some(b"x"), &[], &outside))
+            .expect_err("skipping the final OP_END must fail")
+            .to_string();
+        assert!(error.contains("main@ip0"), "{error}");
+        assert!(
+            error.contains("targets outside the instruction stream"),
+            "{error}"
+        );
+
+        let child = make_function(layout, &outside);
+        let chunk = make_chunk_with_tables(layout, Some(b"x"), &[], &[], &[child], &[0]);
+        let error = decode(&chunk)
+            .expect_err("nested functions are checked as well")
+            .to_string();
+        assert!(error.contains("main.kproto[0]@ip0"), "{error}");
+
+        // Landing on the final `OP_END` is the last valid target.
+        let inside = [
+            op(Opcode::PushNilJump),
+            s(Opcode::PushInt, 1),
+            op(Opcode::End),
+        ];
+        decode(&make_chunk(layout, Some(b"x"), &[], &inside))
+            .expect("a skip inside the function should decode");
+    }
+
+    #[test]
+    fn rejects_main_function_with_parameters() {
+        let function = |num_params, is_vararg, protos| FunctionFixture {
+            num_params,
+            is_vararg,
+            max_stack: 3,
+            strings: &[],
+            locals: &[],
+            protos,
+            instructions: vec![op(Opcode::End)],
+        };
+
+        for (num_params, is_vararg, found) in [
+            (1, false, "found 1 fixed parameters"),
+            (0, true, "found 0 fixed parameters and varargs"),
+            (2, true, "found 2 fixed parameters and varargs"),
+        ] {
+            let error = decode(&function(num_params, is_vararg, vec![]).chunk())
+                .expect_err("a main function with parameters must fail")
+                .to_string();
+            assert!(error.contains("main function"), "{error}");
+            assert!(error.contains(found), "{error}");
+        }
+
+        // Only the main function is restricted.
+        let nested = function(0, false, vec![function(2, true, vec![])]);
+        let proto = decode(&nested.chunk()).expect("nested parameters should decode");
+        assert_eq!(proto.nested()[0].num_params, 2);
+        assert!(proto.nested()[0].is_vararg);
     }
 
     #[test]
