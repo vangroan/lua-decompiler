@@ -31,7 +31,7 @@ const U64_BYTES: usize = 8;
 const MAX_PROTO_DEPTH: usize = 256;
 
 /// As per `lopcode.h`
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Opcode {
     End = 0,
     Return,
@@ -450,6 +450,20 @@ pub struct Proto {
     pub(super) locals: Box<[Local]>,
     pub(super) constants: Constants,
     lines: Box<[i32]>,
+}
+
+impl Proto {
+    /// Opcodes of this function's instructions, in order. Those of nested
+    /// functions are not included; see [`Proto::nested`].
+    pub fn opcodes(&self) -> impl Iterator<Item = Opcode> + '_ {
+        self.ops.iter().map(Op::opcode)
+    }
+
+    /// Functions defined directly inside this one, in the order of the
+    /// prototype table that `OP_CLOSURE` indexes.
+    pub fn nested(&self) -> &[Proto] {
+        &self.constants.protos
+    }
 }
 
 /// Debug information for local variable.
@@ -1755,9 +1769,13 @@ mod tests {
         let proto = decode(&chunk).expect("all Lua 4.0 opcodes should decode");
 
         assert_eq!(proto.ops.len(), 49);
-        for (index, op) in proto.ops.iter().take(48).enumerate() {
-            assert_eq!(op.opcode() as u64, index as u64 + 1);
+        for (index, opcode) in proto.opcodes().take(48).enumerate() {
+            assert_eq!(opcode as u64, index as u64 + 1);
         }
+        let [child] = proto.nested() else {
+            panic!("the chunk has one nested function");
+        };
+        assert!(child.opcodes().eq([Opcode::End]));
         assert!(matches!(
             proto.ops[1],
             Op::Call {

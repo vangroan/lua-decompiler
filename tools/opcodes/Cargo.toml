@@ -1,0 +1,10 @@
+[package]
+name = "opcodes"
+version = "0.1.0"
+edition = "2021"
+description = "Counts the opcodes used by a directory of Lua 4.0 chunks"
+publish = false
+
+[dependencies]
+clap = { version = "4.5.4", features = ["derive"] }
+lua-decompiler = { path = "../.." }

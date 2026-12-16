@@ -16,5 +16,5 @@ clap = { version = "4.5.4", features = ["derive"] }
 # and needs a C compiler. It is a separate member, outside the default
 # members, so that plain `cargo build` and `cargo test` do not need one.
 [workspace]
-members = ["tools/luac40"]
-default-members = ["."]
+members = ["tools/luac40", "tools/opcodes"]
+default-members = [".", "tools/opcodes"]
