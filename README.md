@@ -58,7 +58,8 @@ To inspect the instructions without decompiling them, use `lua40::Decoder`.
 
 ## Releasing
 
-1. In a pull request, change `version` in `Cargo.toml` and run `cargo check` to
+1. In a pull request, change `version` under `[workspace.package]` in the root
+   `Cargo.toml`, which the library and `luad` share, and run `cargo check` to
    update `Cargo.lock`.
 2. After merging it, tag that commit on `main` with the same version and push
    the tag, for example `git tag v0.2.0` and `git push origin v0.2.0`.

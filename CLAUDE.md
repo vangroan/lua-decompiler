@@ -27,7 +27,7 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test                                      # everything that needs no C compiler
 cargo test reconstructs_if_elseif_else_chains   # one test, by name substring
 cargo test lua40::test_call                    # one test module
-cargo test --test cli                           # the luad executable tests
+cargo test -p luad                              # the luad executable tests
 
 cargo run --bin luad -- <chunk>                 # decompile
 cargo run --bin luad -- --disassemble <chunk>   # decoded instruction listing
@@ -86,7 +86,11 @@ round trip that passes locally covers only one chunk layout.
 - `src/lua40/test_*.rs` - end-to-end tests; see [Tests](#tests).
 - `src/lua40/test_support.rs` - instruction encoders, chunk builders, and
   `decompile` helpers shared by the test modules.
-- `src/bin/luad.rs` - `luad` command-line entry point, tested by `tests/cli.rs`.
+- `tools/luad/` - workspace member with the `luad` command-line tool, with its
+  tests in `tests/cli.rs`. It is a default member and shares its version with the
+  library, through `workspace.package` in the root `Cargo.toml`. Dependencies
+  that only a tool needs, such as `clap`, belong to the tool's package; the
+  library has none.
 - `tools/luac40/` - workspace member that builds the reference Lua 4.0 compiler
   (`luac`) from `vendor/lua40`. It is not a default member, so plain `cargo`
   commands do not need a C compiler.
@@ -311,8 +315,8 @@ identical bytecode does. For any parser or Scribe change:
 | `test_function.rs` | nested functions, upvalues, parameters, varargs, and local names |
 | `test_nesting.rs` | long chains and deeply nested code |
 | `test_round_trip.rs` | recompiling with `luac40` and comparing bytecode |
-| `tests/cli.rs` | the `luad` executable |
 | `tests/library.rs` | the public library API, as an external caller uses it |
+| `tools/luad/tests/cli.rs` | the `luad` executable |
 | `tools/opcodes/tests/cli.rs` | the `opcodes` executable |
 
 Test modules must not import from each other. Put a helper that more than one of
